@@ -9,7 +9,9 @@
 // Endpoints (authLevel anonymous: a autenticação é o token do usuário):
 //   GET  /api/gitlab-planner-premium-sync-usuario  → { allowed, user } — o botão aparece?
 //   POST /api/gitlab-planner-premium-sync-usuario  → resultado do sync
-//        body opcional: { lookbackMinutes } (padrão 24 h)
+//        body opcional: { planId, lookbackMinutes } — planId vem da propriedade
+//        "Plano de destino" do web part (padrão: PREMIUM_HOMOLOGACAO_PLAN_ID);
+//        lookbackMinutes padrão 24 h
 //
 // Variáveis de ambiente:
 //   AZURE_TENANT_ID / AZURE_CLIENT_ID / AZURE_CLIENT_SECRET  → app-pnld
@@ -66,14 +68,19 @@ function userSyncDeps(lookbackMinutes) {
       orgUrl: ORG_URL,
     }),
     // Tudo com o token DO USUÁRIO: listar buckets, escrever tasks e rótulos.
-    runChanges: ({ getDelegatedToken, lockOwner }) => {
+    runChanges: ({ getDelegatedToken, lockOwner, planId: planoDoBotao }) => {
       const listProjectBuckets = async ({ projectId }) =>
         premiumDataverse.listProjectBuckets({ projectId, token: await getDelegatedToken(), baseUrl: ORG_URL });
+      // Plano escolhido na propriedade do web part: o bucket padrão é o
+      // "Backlog" desse plano (as demais etapas vêm de withStageBuckets).
+      const planId = planoDoBotao || DEFAULT_PLAN_ID;
+      const outroPlano = planId !== DEFAULT_PLAN_ID;
       return runPremiumChanges({
-        request: { body: { planId: DEFAULT_PLAN_ID, lookbackMinutes }, query: {} },
+        request: { body: { planId, lookbackMinutes }, query: {} },
         deps: {
-          planId: DEFAULT_PLAN_ID,
-          bucketId: DEFAULT_BUCKET_ID,
+          planId,
+          bucketId: outroPlano ? undefined : DEFAULT_BUCKET_ID,
+          bucketName: "Backlog",
           syncPage: premiumSync.withStageBuckets((args) =>
             premiumSync.syncPage({
               ...args,
@@ -102,11 +109,11 @@ app.http("syncGitLabPlannerPremiumUsuario", {
   handler: async (request, context) => {
     const authorization = request.headers.get("authorization");
     if (request.method === "GET") {
-      const res = await checkUserSync({ authorization, deps: userSyncDeps() });
+      const res = await checkUserSync({ authorization, como: request.query?.get?.("como"), deps: userSyncDeps() });
       return { status: res.status, jsonBody: res.body };
     }
     const body = await request.json().catch(() => ({}));
-    const res = await runUserSync({ authorization, deps: userSyncDeps(body?.lookbackMinutes) });
+    const res = await runUserSync({ authorization, body, deps: userSyncDeps(body?.lookbackMinutes) });
     const b = res.body || {};
     context.log(
       `[syncGitLabPlannerPremiumUsuario] user=${b.user} status=${res.status} criados=${b.created} ` +

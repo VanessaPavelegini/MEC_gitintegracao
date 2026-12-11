@@ -60,17 +60,42 @@ function isAllowed(user, allowedUsers) {
   return (allowedUsers || []).some((u) => String(u).trim().toLowerCase() === user);
 }
 
-/** GET: o botão deve aparecer para quem está logado? (não troca token, não roda nada) */
-async function checkUserSync({ authorization, deps }) {
+/**
+ * GET: o botão deve aparecer para quem está logado? (não troca token, não roda nada)
+ *
+ * `como` (opcional): e-mail da pessoa simulada no modo "Ver como" do Portal. A
+ * resposta traz também allowedComo — se o botão apareceria para ELA. Só muda o
+ * que a tela mostra: o POST continua exigindo que o próprio chamador esteja na
+ * lista (e o "Ver como" bloqueia gravações no navegador).
+ */
+async function checkUserSync({ authorization, como, deps }) {
   const who = identify(authorization, deps);
   if (!who.ok) return { status: who.status, body: { allowed: false, error: who.error } };
-  return { status: 200, body: { allowed: isAllowed(who.user, deps.allowedUsers), user: who.user } };
+  const body = { allowed: isAllowed(who.user, deps.allowedUsers), user: who.user };
+  const simulado = String(como || "").trim().toLowerCase();
+  if (simulado) {
+    body.allowedComo = isAllowed(simulado, deps.allowedUsers);
+    body.como = simulado;
+  }
+  return { status: 200, body };
 }
 
-/** POST: roda o sync incremental em nome do usuário. */
-async function runUserSync({ authorization, deps }) {
+const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * POST: roda o sync incremental em nome do usuário.
+ * body.planId (opcional): plano de destino escolhido na propriedade do web
+ * part; sem ele, o sync usa o plano padrão da Function.
+ */
+async function runUserSync({ authorization, body, deps }) {
   const who = identify(authorization, deps);
   if (!who.ok) return { status: who.status, body: { ok: false, error: who.error } };
+
+  const rawPlan = body?.planId ? String(body.planId).trim() : "";
+  if (rawPlan && !GUID.test(rawPlan)) {
+    return { status: 400, body: { ok: false, user: who.user, error: `Plano inválido: "${rawPlan}" não é um GUID.` } };
+  }
+  const planId = rawPlan ? rawPlan.toLowerCase() : undefined;
 
   if (!isAllowed(who.user, deps.allowedUsers)) {
     return { status: 403, body: { ok: false, user: who.user, error: "Usuário sem permissão para sincronizar o Planner." } };
@@ -86,6 +111,7 @@ async function runUserSync({ authorization, deps }) {
   const result = await deps.runChanges({
     getDelegatedToken: async () => dataverseToken,
     lockOwner: `usuario:${who.user}`,
+    planId,
   });
   return { status: result.status, body: { ...result.body, user: who.user } };
 }

@@ -120,3 +120,57 @@ test("exchangeOnBehalfOf propaga o erro do Entra", async () => {
     /AADSTS65001/,
   );
 });
+
+// ─── Plano de destino vindo do botão (propriedade do web part) ───────────────
+
+test("runUserSync repassa ao sync o plano enviado pelo botão", async () => {
+  const d = deps();
+  let recebido;
+  d.runChanges = async (args) => { recebido = args; return { status: 200, body: { ok: true } }; };
+  const plano = "E32A9777-075C-481F-8B2A-E5786504A24F";
+  const res = await runUserSync({
+    authorization: `Bearer ${tokenDe("antoniopimenta@mec.gov.br")}`,
+    body: { planId: plano },
+    deps: d,
+  });
+  assert.equal(res.status, 200);
+  assert.equal(recebido.planId, plano.toLowerCase());
+});
+
+test("runUserSync sem plano no corpo usa o padrão da Function (planId undefined)", async () => {
+  const d = deps();
+  let recebido;
+  d.runChanges = async (args) => { recebido = args; return { status: 200, body: { ok: true } }; };
+  await runUserSync({ authorization: `Bearer ${tokenDe("antoniopimenta@mec.gov.br")}`, deps: d });
+  assert.equal(recebido.planId, undefined);
+});
+
+test("runUserSync recusa plano que não é um GUID (400) sem trocar token", async () => {
+  const d = deps();
+  const res = await runUserSync({
+    authorization: `Bearer ${tokenDe("antoniopimenta@mec.gov.br")}`,
+    body: { planId: "não-é-guid" },
+    deps: d,
+  });
+  assert.equal(res.status, 400);
+  assert.equal(d.calls.length, 0);
+});
+
+// ─── "Ver como" do Portal: o botão aparece como apareceria para a pessoa simulada ──
+
+test("checkUserSync com 'como' responde pela pessoa simulada, sem mudar quem chamou", async () => {
+  const d = deps();
+  const res = await checkUserSync({
+    authorization: `Bearer ${tokenDe("antoniobjunior@mec.gov.br")}`,
+    como: "AntonioPimenta@mec.gov.br",
+    deps: d,
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, { allowed: false, user: "antoniobjunior@mec.gov.br", allowedComo: true, como: "antoniopimenta@mec.gov.br" });
+});
+
+test("checkUserSync com 'como' ainda exige token válido", async () => {
+  const res = await checkUserSync({ authorization: undefined, como: "antoniopimenta@mec.gov.br", deps: deps() });
+  assert.equal(res.status, 401);
+  assert.equal(res.body.allowedComo, undefined);
+});
