@@ -7,3 +7,4 @@ require("./src/functions/gitlab-planner-sync/healthCheck");
 require("./src/functions/gitlab-planner-sync/syncGitLabPlannerPremiumHomologacao");
 require("./src/functions/gitlab-planner-sync/syncGitLabPlannerPremiumChanges");
 require("./src/functions/gitlab-planner-sync/syncGitLabPlannerPremiumTimer");
+require("./src/functions/gitlab-planner-sync/syncGitLabPlannerPremiumUsuario");
