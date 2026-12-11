@@ -198,6 +198,20 @@ function taskDateMatches(actual, expected) {
   return toDateOnly(actual) === toDateOnly(expected);
 }
 
+/** GUID do bucket em "msdyn_projectbucket@odata.bind": "/msdyn_projectbuckets(<id>)". */
+function bucketIdOfBind(entity) {
+  return /\(([^)]+)\)/.exec(entity?.["msdyn_projectbucket@odata.bind"] || "")?.[1];
+}
+
+/** Update que traz SÓ o bucket — o único que o Project aceita para mover a task. */
+function buildBucketMoveEntity({ taskId, want }) {
+  return {
+    "@odata.type": "Microsoft.Dynamics.CRM.msdyn_projecttask",
+    msdyn_projecttaskid: taskId,
+    "msdyn_projectbucket@odata.bind": `/msdyn_projectbuckets(${want})`,
+  };
+}
+
 /**
  * A task do plano já materializou com o conteúdo esperado?
  */
@@ -334,7 +348,10 @@ async function applyBatch({
         token,
         baseUrl: orgUrl,
         fetchImpl,
-        select: "msdyn_subject,msdyn_progress,msdyn_description,msdyn_start,msdyn_finish",
+        select: "msdyn_subject,msdyn_progress,msdyn_description,msdyn_start,msdyn_finish,_msdyn_projectbucket_value",
+      }).then((row) => {
+        if (row) lastRows.set(id, row);
+        return row;
       }).catch(() => null);
 
     const deadline = Date.now() + MATERIALIZE_TIMEOUT_MS;
@@ -367,6 +384,58 @@ async function applyBatch({
     try {
       await premium.discardOperationSet({ operationSetId: setId, token, baseUrl: orgUrl, fetchImpl });
     } catch { /* best effort */ }
+  }
+
+  // ─── Mudança de etapa ──────────────────────────────────────────────────────
+  //
+  // O Project ignora o bucket num update completo da task (assunto, datas,
+  // notas e bucket juntos): a resposta é sucesso e a task fica onde estava.
+  // Só um update que traz APENAS o bucket move a task. Por isso, depois do
+  // update completo, as tasks que ficaram no bucket errado recebem um
+  // segundo set só com o bucket — e o set só é descartado depois que a
+  // mudança aparece na leitura (descartar antes cancela a escrita).
+  async function moveBuckets(setItems) {
+    const moves = [];
+    for (const item of setItems) {
+      const taskId = item.entity.msdyn_projecttaskid;
+      const want = bucketIdOfBind(item.entity);
+      const row = lastRows.get(taskId);
+      if (want && row && row._msdyn_projectbucket_value !== want) moves.push({ item, taskId, want });
+    }
+    if (moves.length === 0) return;
+
+    const falhou = (move, message) => {
+      semTask.add(move.item.issue.iid);
+      result.errors.push({ iid: move.item.issue.iid, message });
+    };
+
+    let setId;
+    try {
+      setId = await runSet(moves.map((m) => ({ entity: buildBucketMoveEntity(m) })), "bucket");
+    } catch (e) {
+      for (const move of moves) falhou(move, `mudança de bucket não enviada: ${e.message}`);
+      return;
+    }
+
+    const pending = new Map(moves.map((m) => [m.taskId, m]));
+    const deadline = Date.now() + MATERIALIZE_TIMEOUT_MS;
+    while (pending.size > 0 && Date.now() < deadline) {
+      for (const lote of chunk([...pending.keys()], MATERIALIZE_CONCURRENCY)) {
+        const rows = await Promise.all(lote.map((id) =>
+          premium.getTaskById({
+            taskId: id, token, baseUrl: orgUrl, fetchImpl, select: "_msdyn_projectbucket_value",
+          }).catch(() => null)));
+        lote.forEach((id, i) => {
+          if (rows[i]?._msdyn_projectbucket_value === pending.get(id).want) pending.delete(id);
+        });
+      }
+      if (pending.size > 0) await new Promise((resolve) => setTimeout(resolve, MATERIALIZE_DELAY_MS));
+    }
+    await discardSet(setId);
+
+    for (const move of pending.values()) {
+      falhou(move, "a task não mudou para o bucket da etapa no Planner Premium (mudança não confirmada)");
+    }
   }
 
   // Na criação, primeiro pergunta o que JÁ existe no plano. Uma task órfã
@@ -403,6 +472,8 @@ async function applyBatch({
   // Issues cujo id de task não ficou confirmado no plano (não materializou):
   // o erro já foi registrado no bloco do set — aqui só não repetimos.
   const semTask = new Set();
+  // Última leitura de cada task (inclui o bucket atual).
+  const lastRows = new Map();
 
   // 1) Modo "update" (rodada de atualização): o lote inteiro vai num set.
   if (mode !== "create") {
@@ -410,6 +481,7 @@ async function applyBatch({
     const faltando = await waitForMaterialization(items);
     await discardSet(setId);
     const confirmed = items.filter((item) => !faltando.has(item.entity.msdyn_projecttaskid));
+    await moveBuckets(confirmed);
     await syncLabelsFor(confirmed, currentLabelsByTask);
     for (const item of items) {
       const id = item.entity.msdyn_projecttaskid;
@@ -453,7 +525,9 @@ async function applyBatch({
     const setId = await runSet(adopted, "update");
     const faltando = await waitForMaterialization(adopted);
     await discardSet(setId);
-    await syncLabelsFor(adopted.filter((item) => !faltando.has(item.existingTaskId)), currentLabelsByTask);
+    const confirmedAdopted = adopted.filter((item) => !faltando.has(item.existingTaskId));
+    await moveBuckets(confirmedAdopted);
+    await syncLabelsFor(confirmedAdopted, currentLabelsByTask);
     for (const item of adopted) {
       if (!faltando.has(item.existingTaskId) && !semTask.has(item.issue.iid)) {
         taskIds[item.entity.msdyn_subject] = item.existingTaskId;
@@ -493,7 +567,7 @@ async function applyBatch({
         planId,
         gitlabIid: issue.iid,
         plannerTaskId: taskId,
-        plannerBucketId: bucketId,
+        plannerBucketId: bucketFor ? bucketFor(issue) : bucketId,
         gitlabUpdatedAt: issue.updated_at,
         hasUpdatedAtColumn,
         issueData: issue,
@@ -790,7 +864,28 @@ async function syncPage({
   return result;
 }
 
+/**
+ * Envolve o syncPage para que cada página use os buckets por etapa do plano
+ * (Backlog, Em desenvolvimento, ...): lista os buckets e passa o mapa
+ * nome → id em bucketsByName. Se a listagem falhar (ex.: dry run sem token
+ * delegado), segue sem o mapa — tudo cai no bucket padrão.
+ *
+ * @param {function} syncPageFn          (args) => Promise<pageResult>
+ * @param {function} listProjectBuckets  ({ projectId }) => Promise<[{ id, name }]>
+ */
+function withStageBuckets(syncPageFn, listProjectBuckets) {
+  return async (args) => {
+    let bucketsByName;
+    try {
+      const buckets = await listProjectBuckets({ projectId: args.planId });
+      bucketsByName = new Map((buckets || []).map((b) => [b.name, b.id]));
+    } catch { /* segue com o bucket padrão */ }
+    return syncPageFn(bucketsByName ? { ...args, bucketsByName } : args);
+  };
+}
+
 module.exports = {
+  withStageBuckets,
   DEFAULT_SKIP_LABELS,
   descriptionFingerprint,
   labelToString,

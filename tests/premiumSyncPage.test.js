@@ -53,13 +53,21 @@ function fakeMapping(existing = []) {
   };
 }
 
-function fakePremium(taskIds = {}, existingSubjects = {}, { currentLabels = {}, labelResult = {} } = {}) {
+const bucketOfBind = (entity) => /\(([^)]+)\)/.exec(entity?.["msdyn_projectbucket@odata.bind"] || "")?.[1];
+
+function fakePremium(taskIds = {}, existingSubjects = {}, { currentLabels = {}, labelResult = {}, taskBuckets = {} } = {}) {
   const calls = [];
   let setSeq = 0;
   // Tasks "criadas" no set: só existem depois do execute (o Dataverse
   // aplica o operation set de forma assíncrona).
   const pending = new Map();
   const materializadas = new Map();
+  // Bucket atual de cada task. Como no Project real: a criação grava o
+  // bucket; o update COMPLETO (com assunto) não move; só o update que traz
+  // apenas o bucket move. Task pré-existente sem bucket informado está no
+  // bucket padrão.
+  const buckets = new Map(Object.entries(taskBuckets));
+  const kinds = new Map();
 
   return {
     calls,
@@ -70,17 +78,22 @@ function fakePremium(taskIds = {}, existingSubjects = {}, { currentLabels = {}, 
     },
     queueCreateTasks: async ({ operationSetId, entities }) => {
       calls.push({ op: "queueCreate", operationSetId, entities });
-      for (const e of entities) pending.set(e.msdyn_projecttaskid, e);
+      for (const e of entities) { pending.set(e.msdyn_projecttaskid, e); kinds.set(e.msdyn_projecttaskid, "create"); }
     },
     queueUpdateTasks: async ({ operationSetId, entities }) => {
       calls.push({ op: "queueUpdate", operationSetId, entities });
-      for (const e of entities) pending.set(e.msdyn_projecttaskid, e);
+      for (const e of entities) { pending.set(e.msdyn_projecttaskid, e); kinds.set(e.msdyn_projecttaskid, "update"); }
     },
     executeOperationSet: async ({ operationSetId }) => {
       calls.push({ op: "execute", operationSetId });
-      for (const [id, entity] of pending) materializadas.set(id, entity);
+      for (const [id, entity] of pending) {
+        const onlyBucket = entity.msdyn_subject === undefined;
+        if (!onlyBucket) materializadas.set(id, entity);
+        if (kinds.get(id) === "create" || onlyBucket) buckets.set(id, bucketOfBind(entity));
+      }
       pending.clear();
     },
+    bucketOf: (taskId) => buckets.get(taskId) ?? BUCKET_ID,
     abandonOperationSet: async ({ operationSetId }) => {
       calls.push({ op: "abandon", operationSetId });
     },
@@ -97,6 +110,7 @@ function fakePremium(taskIds = {}, existingSubjects = {}, { currentLabels = {}, 
         msdyn_description: e.msdyn_description,
         msdyn_start: e.msdyn_start,
         msdyn_finish: e.msdyn_finish,
+        _msdyn_projectbucket_value: buckets.get(taskId) ?? BUCKET_ID,
       };
     },
     synchronizeTaskLabels: async (args) => {
@@ -643,4 +657,130 @@ test("syncPage cria a task no bucket da etapa quando recebe bucketsByName", asyn
   const bucketOf = (iid) => created.find((e) => e.msdyn_subject.startsWith(`[#${iid}]`))["msdyn_projectbucket@odata.bind"];
   assert.equal(bucketOf(1), "/msdyn_projectbuckets(b-dev)");
   assert.equal(bucketOf(2), `/msdyn_projectbuckets(${BUCKET_ID})`, "sem bucket da etapa, usa o padrão");
+});
+
+// ─── Mudança de etapa: mover a task de bucket ────────────────────────────────
+//
+// O update completo da task (assunto, datas, notas, bucket) NÃO move o
+// bucket no Project — só um update com apenas o bucket move.
+
+const SYNC_ARGS = {
+  planId: PLAN_ID, bucketId: BUCKET_ID, page: 1, pageSize: 100,
+  token: "tok", prdToken: "prd-tok",
+  orgUrl: "https://org.crm.dynamics.com", prdBaseUrl: "https://prd.crm.dynamics.com",
+};
+
+test("syncPage move a task existente para o bucket da nova etapa", async () => {
+  const gitlab = fakeGitLab([issue(1, { labels: ["Em desenvolvimento"] })]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 1, pmo_plannertaskid: "task-1", pmo_gitlab_updatedat: "2026-10-10T00:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { taskBuckets: { "task-1": "b-backlog" } });
+
+  const result = await premiumSync.syncPage({
+    ...SYNC_ARGS, gitlab, mapping, premium,
+    bucketsByName: new Map([["Em desenvolvimento", "b-dev"], ["Backlog", "b-backlog"]]),
+  });
+
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.updated, 1);
+  assert.equal(premium.bucketOf("task-1"), "b-dev");
+  const bucketOnly = premium.calls
+    .filter((c) => c.op === "queueUpdate")
+    .flatMap((c) => c.entities)
+    .find((e) => e.msdyn_subject === undefined);
+  assert.deepEqual(Object.keys(bucketOnly).sort(), ["@odata.type", "msdyn_projectbucket@odata.bind", "msdyn_projecttaskid"]);
+  assert.equal(mapping.saved[0].plannerBucketId, "b-dev");
+});
+
+test("syncPage não envia o update de bucket quando a task já está na etapa certa", async () => {
+  const gitlab = fakeGitLab([issue(1, { labels: ["Em desenvolvimento"] })]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 1, pmo_plannertaskid: "task-1", pmo_gitlab_updatedat: "2026-10-10T00:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { taskBuckets: { "task-1": "b-dev" } });
+
+  await premiumSync.syncPage({
+    ...SYNC_ARGS, gitlab, mapping, premium,
+    bucketsByName: new Map([["Em desenvolvimento", "b-dev"]]),
+  });
+
+  assert.equal(premium.calls.filter((c) => c.op === "createSet").length, 1, "só o set do update completo");
+});
+
+test("o set da mudança de bucket só é descartado depois que a task muda de bucket", async () => {
+  const gitlab = fakeGitLab([issue(1, { labels: ["Em desenvolvimento"] })]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 1, pmo_plannertaskid: "task-1", pmo_gitlab_updatedat: "2026-10-10T00:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { taskBuckets: { "task-1": "b-backlog" } });
+  const original = premium.getTaskById;
+  premium.getTaskById = async (args) => {
+    premium.calls.push({ op: "get", bucket: premium.bucketOf(args.taskId) });
+    return original(args);
+  };
+
+  await premiumSync.syncPage({
+    ...SYNC_ARGS, gitlab, mapping, premium,
+    bucketsByName: new Map([["Em desenvolvimento", "b-dev"]]),
+  });
+
+  const ops = premium.calls.map((c) => c.op);
+  const lastDiscard = ops.lastIndexOf("discard");
+  const movedSeen = premium.calls.findIndex((c) => c.op === "get" && c.bucket === "b-dev");
+  assert.ok(movedSeen >= 0 && movedSeen < lastDiscard, ops.join(","));
+});
+
+test("bucket que não muda no prazo vira erro e não avança o mapping", async () => {
+  const gitlab = fakeGitLab([issue(1, { labels: ["Em desenvolvimento"] })]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 1, pmo_plannertaskid: "task-1", pmo_gitlab_updatedat: "2026-10-10T00:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { taskBuckets: { "task-1": "b-backlog" } });
+  const original = premium.getTaskById;
+  premium.getTaskById = async (args) => ({ ...(await original(args)), _msdyn_projectbucket_value: "b-backlog" });
+
+  const result = await premiumSync.syncPage({
+    ...SYNC_ARGS, gitlab, mapping, premium, materializeTimeoutMs: 50, materializeDelayMs: 5,
+    bucketsByName: new Map([["Em desenvolvimento", "b-dev"]]),
+  });
+
+  assert.equal(result.updated, 0);
+  assert.equal(result.errors.length, 1);
+  assert.match(result.errors[0].message, /bucket/);
+  assert.equal(mapping.saved.length, 0);
+});
+
+// ─── withStageBuckets: o sync automático usa os buckets por etapa ────────────
+
+test("withStageBuckets passa ao syncPage o mapa nome → id dos buckets do plano", async () => {
+  const seen = [];
+  const listed = [];
+  const wrapped = premiumSync.withStageBuckets(
+    async (args) => { seen.push(args); return { ok: true }; },
+    async ({ projectId }) => {
+      listed.push(projectId);
+      return [{ id: "b-dev", name: "Em desenvolvimento" }, { id: "b-back", name: "Backlog" }];
+    },
+  );
+
+  await wrapped({ planId: PLAN_ID, page: 1 });
+
+  assert.deepEqual(listed, [PLAN_ID]);
+  assert.equal(seen[0].page, 1);
+  assert.equal(seen[0].bucketsByName.get("Em desenvolvimento"), "b-dev");
+  assert.equal(seen[0].bucketsByName.get("Backlog"), "b-back");
+});
+
+test("withStageBuckets segue sem o mapa quando não consegue listar os buckets", async () => {
+  const seen = [];
+  const wrapped = premiumSync.withStageBuckets(
+    async (args) => { seen.push(args); return { ok: true }; },
+    async () => { throw new Error("sem token"); },
+  );
+
+  await wrapped({ planId: PLAN_ID, dryRun: true });
+
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].bucketsByName, undefined);
 });

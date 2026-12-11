@@ -88,7 +88,8 @@ const deps = {
   planId: DEFAULT_PLAN_ID,
   bucketName: DEFAULT_BUCKET_NAME,
   bucketId: DEFAULT_BUCKET_ID,
-  syncPage: (args) =>
+  // Cada página usa os buckets por etapa do plano (premiumLabelMap.BUCKETS).
+  syncPage: premiumSync.withStageBuckets((args) =>
     premiumSync.syncPage({
       ...args,
       gitlab,
@@ -96,7 +97,7 @@ const deps = {
       premium: premiumDataverse,
       orgUrl: ORG_URL,
       prdBaseUrl: PRD_URL,
-    }),
+    }), listProjectBuckets),
   getDelegatedToken,
   getPrdToken: () => tableStorage.getAccessToken(),
   listProjectBuckets,
