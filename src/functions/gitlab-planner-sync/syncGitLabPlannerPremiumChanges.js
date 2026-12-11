@@ -20,6 +20,7 @@ const gitlabService = require("./gitlabService");
 const premiumDataverse = require("./premiumDataverse");
 const premiumMapping = require("./premiumMapping");
 const premiumSync = require("./premiumSync");
+const premiumPss = require("./premiumPss");
 const { runPremiumChanges } = require("./premiumChangesHandler");
 const { acquireLock, releaseLock } = require("./premiumSyncLock");
 const tableStorage = require("./tableStorage");
@@ -53,6 +54,7 @@ async function listProjectBuckets({ projectId }) {
 // Adaptadores: o syncPage espera estas assinaturas.
 const gitlab = {
   listIssuesPage: (filters) => gitlabService.listIssuesPage(filters),
+  listIssueParticipants: (iid) => gitlabService.listIssueParticipants(iid),
 };
 
 // Trava de execução: blob com nome fixo no container de service-tokens.
@@ -84,6 +86,7 @@ const deps = {
       mapping: premiumMapping,
       premium: premiumDataverse,
       orgUrl: ORG_URL,
+      openPss: ({ planId }) => premiumPss.openPlanPss({ planId, orgUrl: ORG_URL }),
       prdBaseUrl: PRD_URL,
     }), listProjectBuckets),
   getDelegatedToken,

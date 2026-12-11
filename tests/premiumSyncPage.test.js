@@ -29,10 +29,11 @@ const issue = (iid, over = {}) => ({
 
 // Fakes -----------------------------------------------------------------------
 
-function fakeGitLab(items, nextPage = null) {
+function fakeGitLab(items, nextPage = null, participants = {}) {
   const calls = [];
   return {
     calls,
+    listIssueParticipants: async (iid) => (participants[iid] || []).map((username) => ({ username })),
     listIssuesPage: async (filters) => {
       calls.push(filters);
       return { items, nextPage };
@@ -44,7 +45,13 @@ function fakeMapping(existing = []) {
   const saved = [];
   return {
     saved,
-    listMappingsForIids: async ({ iids }) => existing.filter((m) => iids.includes(m.pmo_gitlab_iid)),
+    // Depois de gravar, a releitura enxerga o que foi salvo nesta rodada.
+    listMappingsForIids: async ({ iids }) => {
+      const byIid = new Map(existing.map((m) => [m.pmo_gitlab_iid, m]));
+      for (const sv of saved) byIid.set(sv.gitlabIid, { pmo_gitlab_iid: sv.gitlabIid, pmo_plannertaskid: sv.plannerTaskId });
+      return [...byIid.values()].filter((m) => iids.includes(m.pmo_gitlab_iid));
+    },
+    listMappingsByPlan: async () => existing,
     saveMappingPremium: async (args) => {
       saved.push(args);
       return { pmo_mapeamentoplannerid: `m-${args.gitlabIid}` };
@@ -55,13 +62,16 @@ function fakeMapping(existing = []) {
 
 const bucketOfBind = (entity) => /\(([^)]+)\)/.exec(entity?.["msdyn_projectbucket@odata.bind"] || "")?.[1];
 
-function fakePremium(taskIds = {}, existingSubjects = {}, { currentLabels = {}, labelResult = {}, taskBuckets = {} } = {}) {
+function fakePremium(taskIds = {}, existingSubjects = {}, { currentLabels = {}, labelResult = {}, taskBuckets = {}, planTasks, team, assignments = {} } = {}) {
   const calls = [];
+  // Atribuições: taskId → Set(teamId); só existem depois do execute.
+  const atribuicoes = new Map(Object.entries(assignments).map(([k, v]) => [k, new Set(v)]));
+  const pendingAssign = [];
   let setSeq = 0;
   // Tasks "criadas" no set: só existem depois do execute (o Dataverse
   // aplica o operation set de forma assíncrona).
   const pending = new Map();
-  const materializadas = new Map();
+  const materializadas = new Map((planTasks || []).map((t) => [t.msdyn_projecttaskid, { ...t }]));
   // Bucket atual de cada task. Como no Project real: a criação grava o
   // bucket; o update COMPLETO (com assunto) não move; só o update que traz
   // apenas o bucket move. Task pré-existente sem bucket informado está no
@@ -87,13 +97,31 @@ function fakePremium(taskIds = {}, existingSubjects = {}, { currentLabels = {}, 
     executeOperationSet: async ({ operationSetId }) => {
       calls.push({ op: "execute", operationSetId });
       for (const [id, entity] of pending) {
-        const onlyBucket = entity.msdyn_subject === undefined;
-        if (!onlyBucket) materializadas.set(id, entity);
+        const onlyBucket = Object.keys(entity).every((k) => ["@odata.type", "msdyn_projecttaskid", "msdyn_projectbucket@odata.bind"].includes(k));
+        if (!onlyBucket) materializadas.set(id, { ...materializadas.get(id), ...entity });
         if (kinds.get(id) === "create" || onlyBucket) buckets.set(id, bucketOfBind(entity));
       }
       pending.clear();
+      for (const a of pendingAssign.splice(0)) {
+        const taskId = /\(([^)]+)\)/.exec(a["msdyn_taskid@odata.bind"])[1];
+        const teamId = /\(([^)]+)\)/.exec(a["msdyn_projectteamid@odata.bind"])[1];
+        if (!atribuicoes.has(taskId)) atribuicoes.set(taskId, new Set());
+        atribuicoes.get(taskId).add(teamId);
+      }
     },
+    assignmentsOf: (taskId) => [...(atribuicoes.get(taskId) || [])].sort(),
+    ...(team ? {
+      listPlanTeam: async () => team,
+      listTaskAssignmentsForTasks: async ({ taskIds }) =>
+        new Map((taskIds || []).map((id) => [id, new Set(atribuicoes.get(id) || [])])),
+      queueCreateAssignments: async ({ operationSetId, entities }) => {
+        calls.push({ op: "queueAssign", operationSetId, entities });
+        pendingAssign.push(...entities);
+      },
+    } : {}),
     bucketOf: (taskId) => buckets.get(taskId) ?? BUCKET_ID,
+    taskOf: (taskId) => materializadas.get(taskId),
+    ...(planTasks ? { listPlanTasks: async () => [...materializadas.values()] } : {}),
     abandonOperationSet: async ({ operationSetId }) => {
       calls.push({ op: "abandon", operationSetId });
     },
@@ -783,4 +811,410 @@ test("withStageBuckets segue sem o mapa quando não consegue listar os buckets",
 
   assert.equal(seen.length, 1);
   assert.equal(seen[0].bucketsByName, undefined);
+});
+
+// ─── Eventos de progresso (popup do Kanban) ───────────────────────────────────
+
+test("syncPage avisa o resultado de cada issue: nova, atualizada, igual, pulada", async () => {
+  const gitlab = fakeGitLab([
+    issue(1),
+    issue(2),
+    issue(3),
+    issue(4, { labels: ["CANCELADAS"] }),
+  ]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 2, pmo_plannertaskid: "task-2", pmo_gitlab_updatedat: "2026-10-10T00:00:00.000Z" },
+    { pmo_gitlab_iid: 3, pmo_plannertaskid: "task-3", pmo_gitlab_updatedat: "2026-10-25T00:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { currentLabels: { "task-3": ["l-doing"] } });
+  const eventos = [];
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping, premium, onEvent: (e) => eventos.push(e) });
+
+  const acao = (iid) => eventos.find((e) => e.tipo === "item" && e.iid === iid)?.acao;
+  assert.equal(acao(1), "nova");
+  assert.equal(acao(2), "atualizada");
+  assert.equal(acao(3), "igual");
+  assert.equal(acao(4), "pulada");
+  const item1 = eventos.find((e) => e.tipo === "item" && e.iid === 1);
+  assert.equal(item1.titulo, "Issue 1");
+  assert.equal(item1.url, "http://gitlab/1");
+  assert.ok(eventos.some((e) => e.tipo === "etapa"), "avisa a etapa em andamento");
+});
+
+test("syncPage avisa o erro da issue cuja task não confirmou, com o motivo", async () => {
+  const gitlab = fakeGitLab([issue(1)]);
+  const mapping = fakeMapping([]);
+  const premium = fakePremium();
+  premium.getTaskById = async () => null;
+  const eventos = [];
+
+  await premiumSync.syncPage({
+    ...SYNC_ARGS, gitlab, mapping, premium, materializeTimeoutMs: 20, materializeDelayMs: 5,
+    onEvent: (e) => eventos.push(e),
+  });
+
+  const ev = eventos.find((e) => e.tipo === "item" && e.iid === 1);
+  assert.equal(ev.acao, "erro");
+  assert.match(ev.mensagem, /não apareceu/);
+});
+
+test("syncPage avisa 'rotulos' quando só os rótulos da task mudaram", async () => {
+  const gitlab = fakeGitLab([issue(1)]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 1, pmo_plannertaskid: "task-1", pmo_gitlab_updatedat: "2026-10-25T00:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { currentLabels: { "task-1": [] } });
+  const eventos = [];
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping, premium, onEvent: (e) => eventos.push(e) });
+
+  assert.equal(eventos.find((e) => e.tipo === "item" && e.iid === 1)?.acao, "rotulos");
+});
+
+test("issue atualizada que também acerta rótulos é avisada uma vez só", async () => {
+  const gitlab = fakeGitLab([issue(1)]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 1, pmo_plannertaskid: "task-1", pmo_gitlab_updatedat: "2026-10-10T00:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { currentLabels: { "task-1": [] } });
+  const eventos = [];
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping, premium, onEvent: (e) => eventos.push(e) });
+
+  const itens = eventos.filter((e) => e.tipo === "item" && e.iid === 1).map((e) => e.acao);
+  assert.deepEqual(itens, ["atualizada"]);
+});
+
+
+// ─── Tasks antigas do plano (cadastradas à mão, sem "[#iid]") ────────────────
+//
+// O plano de produção alimenta um Power BI: o sync reconhece a task antiga
+// pelo código da HU e só a leva a 100% quando a issue fecha.
+
+const legacyTask = (id, subject, over = {}) => ({
+  msdyn_projecttaskid: id, msdyn_subject: subject, msdyn_summary: false,
+  createdon: "2025-01-01T00:00:00Z", msdyn_progress: 0.4, ...over,
+});
+
+test("issue aberta sem vínculo adota a task antiga da HU sem escrever nela", async () => {
+  const gitlab = fakeGitLab([issue(723, { title: "HU0541 - [Curso] Editar Curso do Catálogo" })]);
+  const mapping = fakeMapping([]);
+  const premium = fakePremium({}, {}, { planTasks: [legacyTask("antiga", "HU0541 - [Curso] Editar Curso do Catálogo")] });
+
+  const result = await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping, premium });
+
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.created, 0);
+  assert.equal(premium.calls.filter((c) => c.op === "createSet").length, 0, "nada é gravado no Planner");
+  assert.equal(premium.calls.filter((c) => c.op === "syncLabels").length, 0, "rótulos não são tocados");
+  assert.equal(mapping.saved.length, 1);
+  assert.equal(mapping.saved[0].plannerTaskId, "antiga");
+  assert.equal(premium.taskOf("antiga").msdyn_progress, 0.4, "progresso manual preservado");
+});
+
+test("issue fechada leva a task antiga a 100% e só o progresso é enviado", async () => {
+  const gitlab = fakeGitLab([issue(723, { title: "HU0541 - Editar Curso", state: "closed" })]);
+  const mapping = fakeMapping([]);
+  const premium = fakePremium({}, {}, { planTasks: [legacyTask("antiga", "HU0541 - Editar Curso")] });
+
+  const result = await premiumSync.syncPage({ ...SYNC_ARGS, phase: "closed", gitlab, mapping, premium });
+
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.updated, 1);
+  assert.equal(result.skipped, 0);
+  const sent = premium.calls.filter((c) => c.op === "queueUpdate").flatMap((c) => c.entities);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(Object.keys(sent[0]).sort(), ["@odata.type", "msdyn_progress", "msdyn_projecttaskid"]);
+  assert.equal(premium.taskOf("antiga").msdyn_progress, 1);
+  assert.equal(premium.taskOf("antiga").msdyn_subject, "HU0541 - Editar Curso", "título intacto");
+  assert.equal(mapping.saved[0].plannerTaskId, "antiga");
+});
+
+test("task antiga já vinculada: issue aberta alterada não escreve nada e não mexe em rótulo", async () => {
+  const gitlab = fakeGitLab([issue(723, { title: "HU0541 - Editar Curso", labels: ["Em homologação"] })]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 723, pmo_plannertaskid: "antiga", pmo_gitlab_updatedat: "2026-10-10T00:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { planTasks: [legacyTask("antiga", "HU0541 - Editar Curso")] });
+
+  const result = await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping, premium });
+
+  assert.deepEqual(result.errors, []);
+  assert.equal(premium.calls.filter((c) => c.op === "createSet").length, 0);
+  assert.equal(premium.calls.filter((c) => c.op === "syncLabels").length, 0);
+  assert.equal(mapping.saved.length, 1, "o vínculo avança o updated_at para não reprocessar");
+});
+
+test("task antiga já em 100% não é reescrita quando a issue fecha", async () => {
+  const gitlab = fakeGitLab([issue(723, { title: "HU0541 - Editar Curso", state: "closed" })]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 723, pmo_plannertaskid: "antiga", pmo_gitlab_updatedat: "2026-10-10T00:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { planTasks: [legacyTask("antiga", "HU0541 - Editar Curso", { msdyn_progress: 1 })] });
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, phase: "closed", gitlab, mapping, premium });
+
+  assert.equal(premium.calls.filter((c) => c.op === "createSet").length, 0);
+});
+
+test("task antiga já vinculada a outra issue não é adotada: a issue ganha task nova com [#iid]", async () => {
+  const gitlab = fakeGitLab([issue(714, { title: "HU0481 - Cadastrar Ato Autorizativo" })]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 664, pmo_plannertaskid: "antiga", pmo_gitlab_updatedat: "2026-10-10T00:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { planTasks: [legacyTask("antiga", "HU0481 - Cadastrar Ato Autorizativo")] });
+
+  const result = await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping, premium });
+
+  assert.equal(result.created, 1);
+  const created = premium.calls.filter((c) => c.op === "queueCreate").flatMap((c) => c.entities);
+  assert.match(created[0].msdyn_subject, /^\[#714\] /);
+});
+
+test("task criada pelo sync ([#iid]) continua com o espelho completo", async () => {
+  const gitlab = fakeGitLab([issue(1, { title: "HU0001 - Teste" })]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 1, pmo_plannertaskid: "task-1", pmo_gitlab_updatedat: "2026-10-10T00:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { planTasks: [legacyTask("task-1", "[#1] HU0001 - Teste")] });
+
+  const result = await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping, premium });
+
+  assert.equal(result.updated, 1);
+  const sent = premium.calls.filter((c) => c.op === "queueUpdate").flatMap((c) => c.entities);
+  assert.equal(sent[0].msdyn_subject, "[#1] HU0001 - Teste");
+});
+
+test("dry run lista as tasks antigas que seriam adotadas, sem escrever", async () => {
+  const gitlab = fakeGitLab([
+    issue(723, { title: "HU0541 - Editar Curso" }),
+    issue(800, { title: "HU0900 - Sem task antiga" }),
+  ]);
+  const mapping = fakeMapping([]);
+  const premium = fakePremium({}, {}, { planTasks: [legacyTask("antiga", "HU0541 - Editar Curso")] });
+
+  const result = await premiumSync.syncPage({ ...SYNC_ARGS, dryRun: true, gitlab, mapping, premium });
+
+  assert.equal(result.created, 1);
+  assert.equal(mapping.saved.length, 0);
+  assert.equal(premium.calls.filter((c) => c.op === "createSet").length, 0);
+  assert.deepEqual(result.legacy.map((l) => [l.iid, l.taskId, l.acao]), [[723, "antiga", "vincular"]]);
+});
+
+// ─── Posição na árvore do plano ──────────────────────────────────────────────
+//
+// Sem a tarefa-pai, a task nova cai no nível 1, fora da hierarquia.
+
+test("task nova de HU que já existe no plano entra ao lado da task da HU", async () => {
+  const gitlab = fakeGitLab([issue(867, { title: "Apontamentos - HU0311 - Excluir Unidade Vinculada" })]);
+  const premium = fakePremium({}, {}, { planTasks: [
+    legacyTask("hu0311", "HU0311 - [Instituição] Excluir/Inativar Unidades Vinculadas", { _msdyn_parenttask_value: "manter-unidade" }),
+    legacyTask("novas", "Novas do GitLab", { msdyn_summary: true, _msdyn_parenttask_value: "raiz" }),
+  ] });
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping: fakeMapping([]), premium });
+
+  const created = premium.calls.filter((c) => c.op === "queueCreate").flatMap((c) => c.entities);
+  assert.equal(created[0]["msdyn_parenttask@odata.bind"], "/msdyn_projecttasks(manter-unidade)");
+});
+
+test("task nova de HU que não existe no plano entra em Novas do GitLab", async () => {
+  const gitlab = fakeGitLab([issue(900, { title: "HU0900 - Funcionalidade nova" })]);
+  const premium = fakePremium({}, {}, { planTasks: [
+    legacyTask("novas", "Novas do GitLab", { msdyn_summary: true, _msdyn_parenttask_value: "raiz" }),
+  ] });
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping: fakeMapping([]), premium });
+
+  const created = premium.calls.filter((c) => c.op === "queueCreate").flatMap((c) => c.entities);
+  assert.equal(created[0]["msdyn_parenttask@odata.bind"], "/msdyn_projecttasks(novas)");
+});
+
+test("sem Novas do GitLab no plano a task nova não recebe tarefa-pai", async () => {
+  const gitlab = fakeGitLab([issue(900, { title: "Sem código" })]);
+  const premium = fakePremium({}, {}, { planTasks: [] });
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping: fakeMapping([]), premium });
+
+  const created = premium.calls.filter((c) => c.op === "queueCreate").flatMap((c) => c.entities);
+  assert.equal("msdyn_parenttask@odata.bind" in created[0], false);
+});
+
+
+// ─── Atribuições = participantes da issue no GitLab ──────────────────────────
+
+const TEAM = [
+  { teamId: "tm-luis", email: "luispinho@mec.gov.br" },
+  { teamId: "tm-pimenta", email: "antoniopimenta@mec.gov.br" },
+];
+
+test("task nova recebe como atribuídos os participantes que são da equipe do plano", async () => {
+  const gitlab = fakeGitLab([issue(900, { title: "HU0900 - Nova" })], null, { 900: ["luispinho", "antoniopimenta", "fulano"] });
+  const premium = fakePremium({}, {}, { planTasks: [], team: TEAM });
+
+  const result = await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping: fakeMapping([]), premium });
+
+  assert.deepEqual(result.errors, []);
+  const created = premium.calls.filter((c) => c.op === "queueCreate").flatMap((c) => c.entities);
+  assert.deepEqual(premium.assignmentsOf(created[0].msdyn_projecttaskid), ["tm-luis", "tm-pimenta"]);
+});
+
+test("task do sync atualizada só ganha as atribuições que faltam", async () => {
+  const gitlab = fakeGitLab([issue(1, { title: "HU0001 - Teste" })], null, { 1: ["luispinho", "antoniopimenta"] });
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 1, pmo_plannertaskid: "task-1", pmo_gitlab_updatedat: "2026-10-10T00:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, {
+    planTasks: [legacyTask("task-1", "[#1] HU0001 - Teste")], team: TEAM, assignments: { "task-1": ["tm-luis", "tm-manual"] },
+  });
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping, premium });
+
+  const sent = premium.calls.filter((c) => c.op === "queueAssign").flatMap((c) => c.entities);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(premium.assignmentsOf("task-1"), ["tm-luis", "tm-manual", "tm-pimenta"], "atribuição manual preservada");
+});
+
+test("task antiga não recebe atribuições do GitLab", async () => {
+  const gitlab = fakeGitLab([issue(723, { title: "HU0541 - Editar Curso", state: "closed" })], null, { 723: ["luispinho"] });
+  const premium = fakePremium({}, {}, { planTasks: [legacyTask("antiga", "HU0541 - Editar Curso")], team: TEAM });
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, phase: "closed", gitlab, mapping: fakeMapping([]), premium });
+
+  assert.equal(premium.calls.filter((c) => c.op === "queueAssign").length, 0);
+});
+
+// ─── Colunas personalizadas (TIME, KANBAN, Estágio da HU, Rótulos2, Rótulo3) ──
+//
+// Gravadas pela API do Project (PSS) a partir dos rótulos do GitLab; só em
+// task do sync ([#iid]); sem rótulo correspondente a coluna não é tocada.
+
+const PSS_FIELDS = [
+  { id: "F-TIME", name: "TIME", custom: true, values: [
+    { id: "O-CHILLI", value: "TIME CHILLI", order: 1 }, { id: "O-PEPPER", value: "TIME PEPPER", order: 2 },
+  ] },
+  { id: "F-KANBAN", name: "KANBAN", custom: true, values: [
+    { id: "O-DEV", value: "Desenvolvimento", order: 4 }, { id: "O-HOMOLOG", value: "Em homologação", order: 7 },
+  ] },
+];
+
+function fakePss({ values = {}, failOpen = false, failPatch = {} } = {}) {
+  const patches = [];
+  const opened = [];
+  const openPss = async ({ planId }) => {
+    opened.push(planId);
+    if (failOpen) throw new Error("PSS openproject falhou (401)");
+    return {
+      listFields: async () => PSS_FIELDS,
+      listTaskValues: async () => new Map(Object.entries(values).map(([k, v]) => [k.toLowerCase(), v])),
+      patchTask: async (taskId, body) => {
+        if (failPatch[taskId]) throw new Error(failPatch[taskId]);
+        patches.push({ taskId, body });
+      },
+    };
+  };
+  return { openPss, patches, opened };
+}
+
+test("task nova recebe TIME e KANBAN pelos rótulos do GitLab", async () => {
+  const gitlab = fakeGitLab([issue(900, { title: "HU0900 - Nova", labels: ["Time PEPPER", "EM HOMOLOGAÇÃO"] })]);
+  const premium = fakePremium({}, {}, { planTasks: [] });
+  const pss = fakePss();
+
+  const result = await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping: fakeMapping([]), premium, openPss: pss.openPss });
+
+  assert.deepEqual(result.errors, []);
+  const created = premium.calls.filter((c) => c.op === "queueCreate").flatMap((c) => c.entities);
+  assert.deepEqual(pss.patches, [{ taskId: created[0].msdyn_projecttaskid, body: { "F-TIME": "O-PEPPER", "F-KANBAN": "O-HOMOLOG" } }]);
+  assert.equal(result.columns.updated, 1);
+});
+
+test("task do sync só recebe as colunas que diferem do valor atual", async () => {
+  const gitlab = fakeGitLab([issue(1, { title: "HU0001 - Teste", labels: ["Time PEPPER", "Em desenvolvimento"] })]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 1, pmo_plannertaskid: "task-1", pmo_gitlab_updatedat: "2026-10-20T10:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { planTasks: [legacyTask("task-1", "[#1] HU0001 - Teste")] });
+  const pss = fakePss({ values: { "TASK-1": { "F-TIME": "o-pepper", "F-KANBAN": "O-HOMOLOG" } } });
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping, premium, openPss: pss.openPss });
+
+  assert.deepEqual(pss.patches, [{ taskId: "task-1", body: { "F-KANBAN": "O-DEV" } }], "issue igual também é conferida; TIME já certo");
+});
+
+test("coluna já igual ao GitLab não gera escrita", async () => {
+  const gitlab = fakeGitLab([issue(1, { title: "HU0001 - Teste", labels: ["Time CHILLI"] })]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 1, pmo_plannertaskid: "task-1", pmo_gitlab_updatedat: "2026-10-20T10:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { planTasks: [legacyTask("task-1", "[#1] HU0001 - Teste")] });
+  const pss = fakePss({ values: { "task-1": { "F-TIME": "O-CHILLI" } } });
+
+  const result = await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping, premium, openPss: pss.openPss });
+
+  assert.deepEqual(pss.patches, []);
+  assert.equal(result.columns.updated, 0);
+});
+
+test("task antiga não tem colunas gravadas pelo sync", async () => {
+  const gitlab = fakeGitLab([issue(723, { title: "HU0541 - Editar Curso", labels: ["Time PEPPER"] })]);
+  const premium = fakePremium({}, {}, { planTasks: [legacyTask("antiga", "HU0541 - Editar Curso")] });
+  const pss = fakePss();
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping: fakeMapping([]), premium, openPss: pss.openPss });
+
+  assert.deepEqual(pss.patches, []);
+});
+
+test("sem rótulo correspondente nenhuma coluna é tocada (nem o PSS é aberto)", async () => {
+  const gitlab = fakeGitLab([issue(900, { title: "HU0900 - Nova", labels: ["Instituição"] })]);
+  const premium = fakePremium({}, {}, { planTasks: [] });
+  const pss = fakePss();
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping: fakeMapping([]), premium, openPss: pss.openPss });
+
+  assert.deepEqual(pss.patches, []);
+  assert.deepEqual(pss.opened, []);
+});
+
+test("falha ao abrir o PSS não derruba o sync: as tasks são gravadas e o motivo é informado", async () => {
+  const gitlab = fakeGitLab([issue(900, { title: "HU0900 - Nova", labels: ["Time PEPPER"] })]);
+  const premium = fakePremium({}, {}, { planTasks: [] });
+  const pss = fakePss({ failOpen: true });
+
+  const result = await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping: fakeMapping([]), premium, openPss: pss.openPss });
+
+  assert.equal(result.created, 1);
+  assert.deepEqual(result.errors, []);
+  assert.match(result.columns.error, /openproject.*401/);
+});
+
+test("falha ao gravar a coluna de uma task vira erro da issue, sem parar as outras", async () => {
+  const gitlab = fakeGitLab([
+    issue(1, { title: "HU0001 - A", labels: ["Time PEPPER"] }),
+    issue(2, { title: "HU0002 - B", labels: ["Time CHILLI"] }),
+  ]);
+  const mapping = fakeMapping([
+    { pmo_gitlab_iid: 1, pmo_plannertaskid: "task-1", pmo_gitlab_updatedat: "2026-10-20T10:00:00.000Z" },
+    { pmo_gitlab_iid: 2, pmo_plannertaskid: "task-2", pmo_gitlab_updatedat: "2026-10-20T10:00:00.000Z" },
+  ]);
+  const premium = fakePremium({}, {}, { planTasks: [legacyTask("task-1", "[#1] A"), legacyTask("task-2", "[#2] B")] });
+  const pss = fakePss({ failPatch: { "task-1": "PSS PATCH falhou (404)" } });
+
+  const result = await premiumSync.syncPage({ ...SYNC_ARGS, gitlab, mapping, premium, openPss: pss.openPss });
+
+  assert.deepEqual(pss.patches.map((p) => p.taskId), ["task-2"]);
+  assert.equal(result.errors.length, 1);
+  assert.equal(result.errors[0].iid, 1);
+  assert.match(result.errors[0].message, /colunas.*404/);
+});
+
+test("dry run não abre o PSS", async () => {
+  const gitlab = fakeGitLab([issue(900, { title: "HU0900 - Nova", labels: ["Time PEPPER"] })]);
+  const pss = fakePss();
+
+  await premiumSync.syncPage({ ...SYNC_ARGS, dryRun: true, gitlab, mapping: fakeMapping([]), premium: fakePremium({}, {}, { planTasks: [] }), openPss: pss.openPss });
+
+  assert.deepEqual(pss.opened, []);
 });

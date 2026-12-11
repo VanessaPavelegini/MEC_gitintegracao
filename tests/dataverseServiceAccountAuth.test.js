@@ -136,3 +136,53 @@ test("getDataverseDelegatedToken falha com a dica de reautorização quando não
     delete process.env.PREMIUM_SYNC_TOKEN_FILE;
   }
 });
+
+// ─── Token do Project (PSS) — colunas personalizadas ─────────────────────────
+
+test("getProjectServiceToken usa o cliente do Azure CLI e o escopo do Project", async () => {
+  const fetchImpl = fakeFetch([{ status: 200, body: { access_token: "pss-1", expires_in: 3600 } }]);
+  const store = { read: async () => "rt-pss", save: async () => {} };
+
+  const token = await auth.getProjectServiceToken({ fetchImpl, tokenStore: store });
+
+  assert.equal(token, "pss-1");
+  const body = fetchImpl.calls[0].body;
+  assert.equal(body.client_id, auth.PSS_CLIENT_ID);
+  assert.equal(body.client_id, "04b07795-8ddb-461a-bbee-02f9e1bf7b46");
+  assert.equal(body.refresh_token, "rt-pss");
+  assert.equal(body.scope, "https://project.microsoft.com/user_impersonation offline_access");
+  assert.equal(body.client_secret, undefined);
+});
+
+test("getProjectServiceToken guarda o refresh token rotacionado no store do PSS", async () => {
+  const fetchImpl = fakeFetch([{ status: 200, body: { access_token: "t", refresh_token: "rt-pss-novo" } }]);
+  const saved = [];
+  const store = { read: async () => "rt-pss", save: async (t) => saved.push(t) };
+
+  await auth.getProjectServiceToken({ fetchImpl, tokenStore: store });
+
+  assert.deepEqual(saved, ["rt-pss-novo"]);
+});
+
+test("getProjectServiceToken sem refresh token explica como autorizar", async () => {
+  const store = { read: async () => null, save: async () => {} };
+  await assert.rejects(
+    () => auth.getProjectServiceToken({ fetchImpl: fakeFetch([{ status: 200, body: {} }]), tokenStore: store }),
+    /--project/
+  );
+});
+
+test("o token do PSS fica em blob e arquivo próprios, separados do token do Dataverse", () => {
+  assert.equal(auth.PSS_BLOB_NAME, "premium-pss-refresh-token.json");
+  assert.notEqual(auth.PSS_BLOB_NAME, auth.BLOB_NAME);
+  assert.match(auth.PSS_LOCAL_FILE, /\.premium-pss-refresh-token\.json$/);
+});
+
+test("localFileTokenStore aceita o arquivo por parâmetro", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pss-")), "t.json");
+  const store = auth.localFileTokenStore({ file });
+  await store.save("rt-x");
+  assert.equal(await store.read(), "rt-x");
+});

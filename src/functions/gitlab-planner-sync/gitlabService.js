@@ -311,7 +311,19 @@ function mapLabelToBucket(label) {
 
 // ─── Exports ──────────────────────────────────────────────────────────────────
 
+/**
+ * Participantes da issue (autor, responsáveis e quem comentou) — viram as
+ * atribuições da task no Planner Premium.
+ */
+async function listIssueParticipants(iid, projectPath) {
+  const client = getGitLabClient();
+  const projectId = await getProjectId(projectPath);
+  const response = await client.get(`/projects/${projectId}/issues/${iid}/participants`, { params: { per_page: 100 } });
+  return response.data || [];
+}
+
 module.exports = {
+  listIssueParticipants,
   getGitLabClient,
   getProjectId,
   getIssue,

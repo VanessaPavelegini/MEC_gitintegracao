@@ -64,7 +64,7 @@ function buildDescription(issue) {
  * @param {string}  args.bucketId GUID do msdyn_projectbucket
  * @returns {object} entidade no formato mscrm.crmbaseentity
  */
-function buildTaskEntity({ issue, projectId, bucketId, taskId }) {
+function buildTaskEntity({ issue, projectId, bucketId, taskId, parentTaskId }) {
   const start = require("./premiumSync").toDateOnly(issue?.created_at);
   const finish = require("./premiumSync").computeFinishDate(start, issue?.due_date);
   const scheduledStart = start ? `${start}T09:00:00Z` : null;
@@ -82,6 +82,8 @@ function buildTaskEntity({ issue, projectId, bucketId, taskId }) {
     msdyn_progress: issue?.state === "closed" ? 1 : 0,
     "msdyn_project@odata.bind": `/msdyn_projects(${projectId})`,
     "msdyn_projectbucket@odata.bind": `/msdyn_projectbuckets(${bucketId})`,
+    // Lugar na árvore do plano; sem pai a task cai no nível 1.
+    ...(parentTaskId ? { "msdyn_parenttask@odata.bind": `/msdyn_projecttasks(${parentTaskId})` } : {}),
   };
 }
 
@@ -511,7 +513,74 @@ async function findTaskIdsBySubjects({ projectId, subjects, token, baseUrl, fetc
   return map;
 }
 
+/**
+ * Tasks do plano com o que o sync precisa para reconhecer as antigas
+ * (cadastradas à mão): assunto, se é tarefa-resumo, criação, progresso e bucket.
+ */
+async function listPlanTasks({ projectId, token, baseUrl, fetchImpl }) {
+  const filter = `_msdyn_project_value eq '${projectId}'`;
+  const select = "msdyn_projecttaskid,msdyn_subject,msdyn_summary,createdon,msdyn_progress,_msdyn_projectbucket_value,_msdyn_parenttask_value";
+  const query = `?$select=${select}&$filter=${encodeURIComponent(filter)}&$top=5000`;
+
+  const { body } = await dataverseRequest({
+    baseUrl,
+    path: `/msdyn_projecttasks${query}`,
+    method: "GET",
+    token,
+    fetchImpl,
+  });
+  return body?.value || [];
+}
+
+/**
+ * Equipe do plano: id do membro (msdyn_projectteam) e o e-mail do usuário.
+ * A atribuição de uma task aponta para o membro da equipe, não para o usuário.
+ */
+async function listPlanTeam({ projectId, token, baseUrl, fetchImpl }) {
+  const filter = `_msdyn_project_value eq ${projectId}`;
+  const expand = "msdyn_bookableresourceid($select=name;$expand=UserId($select=domainname))";
+  const query = `?$select=msdyn_name&$filter=${encodeURIComponent(filter)}&$expand=${encodeURIComponent(expand)}&$top=5000`;
+  const { body } = await dataverseRequest({ baseUrl, path: `/msdyn_projectteams${query}`, method: "GET", token, fetchImpl });
+  return (body?.value || []).map((t) => ({
+    teamId: t.msdyn_projectteamid,
+    email: String(t.msdyn_bookableresourceid?.UserId?.domainname || "").toLowerCase(),
+    name: t.msdyn_bookableresourceid?.name || t.msdyn_name,
+  }));
+}
+
+/** Atribuições atuais: taskId → Set(id do membro da equipe). */
+async function listTaskAssignmentsForTasks({ taskIds, token, baseUrl, fetchImpl }) {
+  const result = new Map((taskIds || []).map((id) => [id, new Set()]));
+  const ids = [...result.keys()];
+  for (let i = 0; i < ids.length; i += 50) {
+    const conds = ids.slice(i, i + 50).map((id) => `_msdyn_taskid_value eq ${id}`).join(" or ");
+    const query = `?$select=_msdyn_taskid_value,_msdyn_projectteamid_value&$filter=${encodeURIComponent(conds)}&$top=5000`;
+    const { body } = await dataverseRequest({ baseUrl, path: `/msdyn_resourceassignments${query}`, method: "GET", token, fetchImpl });
+    for (const row of body?.value || []) {
+      result.get(row._msdyn_taskid_value)?.add(row._msdyn_projectteamid_value);
+    }
+  }
+  return result;
+}
+
+/** Enfileira atribuições (msdyn_resourceassignment) no operation set. */
+async function queueCreateAssignments({ operationSetId, entities, token, baseUrl, fetchImpl }) {
+  const { body } = await dataverseRequest({
+    baseUrl,
+    path: "/msdyn_PssCreateV2",
+    method: "POST",
+    body: { OperationSetId: operationSetId, EntityCollection: entities },
+    token,
+    fetchImpl,
+  });
+  return body;
+}
+
 module.exports = {
+  listPlanTeam,
+  listTaskAssignmentsForTasks,
+  queueCreateAssignments,
+  listPlanTasks,
   ENTITY_TYPE,
   SUBJECT_MAX_LENGTH,
   DESCRIPTION_MAX_LENGTH,

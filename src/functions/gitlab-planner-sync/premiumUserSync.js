@@ -108,12 +108,54 @@ async function runUserSync({ authorization, body, deps }) {
     return { status: 401, body: { ok: false, user: who.user, error: `Não foi possível agir em nome do usuário: ${e?.message || e}` } };
   }
 
-  const result = await deps.runChanges({
-    getDelegatedToken: async () => dataverseToken,
-    lockOwner: `usuario:${who.user}`,
+  // A sincronização roda na fila (pode levar minutos); o Kanban acompanha
+  // pelo progresso (getUserSyncProgress) com o jobId devolvido aqui.
+  const jobId = await deps.startJob({
+    dataverseToken,
+    user: who.user,
     planId,
+    lookbackMinutes: body?.lookbackMinutes,
   });
-  return { status: result.status, body: { ...result.body, user: who.user } };
+  return { status: 202, body: { ok: true, jobId, user: who.user } };
+}
+
+/**
+ * Worker da fila: roda o sync incremental com o token do usuário que veio na
+ * mensagem e grava o progresso a cada evento.
+ */
+async function runQueuedSync({ message, deps }) {
+  const progress = deps.createProgress({ jobId: message.jobId, user: message.user, planId: message.planId });
+  await progress.start();
+  let body;
+  try {
+    const result = await deps.runChanges({
+      getDelegatedToken: async () => message.dataverseToken,
+      lockOwner: `usuario:${message.user}`,
+      planId: message.planId,
+      lookbackMinutes: message.lookbackMinutes,
+      onEvent: (ev) => progress.event(ev),
+    });
+    body = result?.body || { ok: false, error: "sem resultado" };
+  } catch (e) {
+    body = { ok: false, error: e?.message || String(e) };
+  }
+  await progress.finish(body);
+  return body;
+}
+
+const JOB_ID = /^[A-Za-z0-9-]{1,64}$/;
+
+/** GET do progresso: só quem iniciou a execução enxerga. */
+async function getUserSyncProgress({ authorization, jobId, deps }) {
+  const who = identify(authorization, deps);
+  if (!who.ok) return { status: who.status, body: { ok: false, error: who.error } };
+  if (!JOB_ID.test(String(jobId || ""))) return { status: 400, body: { ok: false, error: "Execução inválida." } };
+  const data = await deps.readProgress(jobId);
+  // Execução de outra pessoa responde como inexistente (não revela que existe).
+  if (!data || String(data.user || "").toLowerCase() !== who.user) {
+    return { status: 404, body: { ok: false, error: "Execução não encontrada." } };
+  }
+  return { status: 200, body: data };
 }
 
 /**
@@ -143,4 +185,4 @@ async function exchangeOnBehalfOf({ assertion, tenantId, clientId, clientSecret,
   return data.access_token;
 }
 
-module.exports = { runUserSync, checkUserSync, exchangeOnBehalfOf, decodeClaims };
+module.exports = { runUserSync, checkUserSync, runQueuedSync, getUserSyncProgress, exchangeOnBehalfOf, decodeClaims };

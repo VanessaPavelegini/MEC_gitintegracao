@@ -6,3 +6,5 @@ spfx-webpart
 tmp
 *.zip
 local.settings.json
+.premium-*.json
+.playwright-mcp

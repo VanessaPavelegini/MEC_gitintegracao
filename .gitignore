@@ -37,6 +37,12 @@ AzureStorageEmulator.exe
 # Token de TESTE de outra conta (usado por scripts/verificar-acesso-escrita-premium.js)
 .premium-refresh-token.test.json
 
+# Token da conta de serviço para a API do Project (colunas personalizadas)
+.premium-pss-refresh-token.json
+
+# Capturas do Playwright (respostas e cabeçalhos com tokens)
+.playwright-mcp/
+
 # Logs
 *.log
 logs/

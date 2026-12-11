@@ -35,25 +35,24 @@ function deps(over = {}) {
       calls.push({ op: "obo", assertion });
       return "dataverse-token-do-usuario";
     },
-    runChanges: async ({ getDelegatedToken, lockOwner }) => {
-      calls.push({ op: "changes", token: await getDelegatedToken(), lockOwner });
-      return { status: 200, body: { ok: true, created: 1, updated: 2, errors: [] } };
+    // POST: a sincronização vai para a fila; devolve o número da execução.
+    startJob: async (job) => {
+      calls.push({ op: "start", ...job });
+      return "job-123";
     },
     ...over,
   };
 }
 
-test("usuário autorizado: troca o token em nome dele e roda o sync com esse token", async () => {
+test("usuário autorizado: troca o token em nome dele e põe a sincronização na fila", async () => {
   const d = deps();
   const res = await runUserSync({ authorization: `Bearer ${tokenDe("AntonioPimenta@mec.gov.br")}`, deps: d });
 
-  assert.equal(res.status, 200);
-  assert.equal(res.body.ok, true);
-  assert.equal(res.body.updated, 2);
-  assert.equal(res.body.user, "antoniopimenta@mec.gov.br");
-  const changes = d.calls.find((c) => c.op === "changes");
-  assert.equal(changes.token, "dataverse-token-do-usuario");
-  assert.equal(changes.lockOwner, "usuario:antoniopimenta@mec.gov.br");
+  assert.equal(res.status, 202);
+  assert.deepEqual(res.body, { ok: true, jobId: "job-123", user: "antoniopimenta@mec.gov.br" });
+  const start = d.calls.find((c) => c.op === "start");
+  assert.equal(start.dataverseToken, "dataverse-token-do-usuario");
+  assert.equal(start.user, "antoniopimenta@mec.gov.br");
 });
 
 test("sem token devolve 401 e não roda nada", async () => {
@@ -76,7 +75,7 @@ test("usuário fora da lista de autorizados devolve 403 e não roda o sync", asy
   const d = deps();
   const res = await runUserSync({ authorization: `Bearer ${tokenDe("outra.pessoa@mec.gov.br")}`, deps: d });
   assert.equal(res.status, 403);
-  assert.equal(d.calls.filter((c) => c.op === "changes").length, 0);
+  assert.equal(d.calls.filter((c) => c.op === "start").length, 0);
 });
 
 test("a troca on-behalf-of recusada pelo Entra devolve 401 (token forjado ou vencido)", async () => {
@@ -126,21 +125,21 @@ test("exchangeOnBehalfOf propaga o erro do Entra", async () => {
 test("runUserSync repassa ao sync o plano enviado pelo botão", async () => {
   const d = deps();
   let recebido;
-  d.runChanges = async (args) => { recebido = args; return { status: 200, body: { ok: true } }; };
+  d.startJob = async (args) => { recebido = args; return "job-1"; };
   const plano = "E32A9777-075C-481F-8B2A-E5786504A24F";
   const res = await runUserSync({
     authorization: `Bearer ${tokenDe("antoniopimenta@mec.gov.br")}`,
     body: { planId: plano },
     deps: d,
   });
-  assert.equal(res.status, 200);
+  assert.equal(res.status, 202);
   assert.equal(recebido.planId, plano.toLowerCase());
 });
 
 test("runUserSync sem plano no corpo usa o padrão da Function (planId undefined)", async () => {
   const d = deps();
   let recebido;
-  d.runChanges = async (args) => { recebido = args; return { status: 200, body: { ok: true } }; };
+  d.startJob = async (args) => { recebido = args; return "job-1"; };
   await runUserSync({ authorization: `Bearer ${tokenDe("antoniopimenta@mec.gov.br")}`, deps: d });
   assert.equal(recebido.planId, undefined);
 });
@@ -173,4 +172,74 @@ test("checkUserSync com 'como' ainda exige token válido", async () => {
   const res = await checkUserSync({ authorization: undefined, como: "antoniopimenta@mec.gov.br", deps: deps() });
   assert.equal(res.status, 401);
   assert.equal(res.body.allowedComo, undefined);
+});
+
+// ─── Fila: o worker roda o sync e grava o progresso ───────────────────────────
+
+const { runQueuedSync, getUserSyncProgress } = require("../src/functions/gitlab-planner-sync/premiumUserSync");
+
+function fakeProgress() {
+  const log = [];
+  return {
+    log,
+    start: async () => log.push("start"),
+    event: async (e) => log.push(e),
+    finish: async (body) => log.push({ fim: body }),
+  };
+}
+
+test("runQueuedSync roda o sync com o token da mensagem e repassa os eventos ao progresso", async () => {
+  const progress = fakeProgress();
+  let args;
+  await runQueuedSync({
+    message: { jobId: "job-1", user: "antoniopimenta@mec.gov.br", planId: "p1", lookbackMinutes: 60, dataverseToken: "dv" },
+    deps: {
+      createProgress: () => progress,
+      runChanges: async (a) => {
+        args = { ...a, token: await a.getDelegatedToken() };
+        a.onEvent({ tipo: "item", iid: 7, acao: "nova" });
+        return { status: 200, body: { ok: true, created: 1 } };
+      },
+    },
+  });
+  assert.equal(args.token, "dv");
+  assert.equal(args.planId, "p1");
+  assert.equal(args.lookbackMinutes, 60);
+  assert.equal(args.lockOwner, "usuario:antoniopimenta@mec.gov.br");
+  assert.equal(progress.log[0], "start");
+  assert.deepEqual(progress.log[1], { tipo: "item", iid: 7, acao: "nova" });
+  assert.deepEqual(progress.log.at(-1), { fim: { ok: true, created: 1 } });
+});
+
+test("runQueuedSync registra a falha no progresso quando o sync lança erro", async () => {
+  const progress = fakeProgress();
+  await runQueuedSync({
+    message: { jobId: "j", user: "u", dataverseToken: "dv" },
+    deps: { createProgress: () => progress, runChanges: async () => { throw new Error("Dataverse fora"); } },
+  });
+  assert.deepEqual(progress.log.at(-1), { fim: { ok: false, error: "Dataverse fora" } });
+});
+
+test("getUserSyncProgress devolve o progresso só para quem iniciou a execução", async () => {
+  const salvo = { jobId: "job-1", user: "antoniopimenta@mec.gov.br", status: "rodando" };
+  const d = { ...deps(), readProgress: async (id) => (id === "job-1" ? salvo : null) };
+
+  const dono = await getUserSyncProgress({ authorization: `Bearer ${tokenDe("antoniopimenta@mec.gov.br")}`, jobId: "job-1", deps: d });
+  assert.equal(dono.status, 200);
+  assert.equal(dono.body.status, "rodando");
+
+  const outro = await getUserSyncProgress({ authorization: `Bearer ${tokenDe("outra@mec.gov.br")}`, jobId: "job-1", deps: d });
+  assert.equal(outro.status, 404);
+
+  const inexistente = await getUserSyncProgress({ authorization: `Bearer ${tokenDe("antoniopimenta@mec.gov.br")}`, jobId: "nada", deps: d });
+  assert.equal(inexistente.status, 404);
+
+  const semToken = await getUserSyncProgress({ authorization: undefined, jobId: "job-1", deps: d });
+  assert.equal(semToken.status, 401);
+});
+
+test("getUserSyncProgress recusa jobId com caracteres de caminho", async () => {
+  const d = { ...deps(), readProgress: async () => { throw new Error("não devia ler"); } };
+  const res = await getUserSyncProgress({ authorization: `Bearer ${tokenDe("antoniopimenta@mec.gov.br")}`, jobId: "../x", deps: d });
+  assert.equal(res.status, 400);
 });

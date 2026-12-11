@@ -21,7 +21,15 @@
 // é bloqueado com UserNotLicensed.
 //
 // Como rodar (localmente, com local.settings.json presente na raiz):
-//   node scripts/autorizarContaServicoPremium.js
+//   node scripts/autorizarContaServicoPremium.js            → token do Dataverse
+//   node scripts/autorizarContaServicoPremium.js --project  → token do Project (PSS)
+//
+// --project: as colunas personalizadas do plano (TIME, KANBAN, Estágio da HU,
+// Rótulos2, Rótulo3) só são gravadas pela API do Project
+// (https://project.microsoft.com/pss). O token dela é pedido com o cliente
+// público do Azure CLI e fica em outro blob (premium-pss-refresh-token.json)
+// e outro arquivo local (.premium-pss-refresh-token.json). Entre com a mesma
+// conta portaldedemandas@mec.gov.br.
 //
 // O script imprime uma URL + código. Abra a URL em qualquer navegador, entre
 // com o código e faça login com a conta que vai escrever
@@ -48,8 +56,12 @@ if (!globalThis.crypto) globalThis.crypto = require("node:crypto").webcrypto;
 
 const ORG_URL = process.env.DATAVERSE_URL_PREMIUM || "https://orgcf194dda.crm.dynamics.com";
 const CONTAINER = process.env.PREMIUM_SYNC_BLOB_CONTAINER || "service-tokens";
-const BLOB_NAME = process.env.PREMIUM_SYNC_BLOB_NAME || "premium-dataverse-refresh-token.json";
-const LOCAL_COPY = path.join(__dirname, "..", ".premium-refresh-token.json");
+const PROJECT_MODE = process.argv.includes("--project");
+const auth = require("../src/shared/dataverseServiceAccountAuth");
+const BLOB_NAME = PROJECT_MODE ? auth.PSS_BLOB_NAME : (process.env.PREMIUM_SYNC_BLOB_NAME || "premium-dataverse-refresh-token.json");
+const LOCAL_COPY = path.join(__dirname, "..", PROJECT_MODE ? ".premium-pss-refresh-token.json" : ".premium-refresh-token.json");
+const clientId = () => (PROJECT_MODE ? auth.PSS_CLIENT_ID : process.env.AZURE_CLIENT_ID);
+const SCOPE = PROJECT_MODE ? auth.PSS_SCOPE : `${ORG_URL}/user_impersonation offline_access`;
 const FUNCTION_APP = "func-gitintegracao";
 const RESOURCE_GROUP = "rg-pnld-app-hmg-mec";
 const SUBSCRIPTION = "ccmecapppnld13383hom";
@@ -90,8 +102,8 @@ function connectionStringDoFunctionApp() {
 
 async function iniciarDeviceCodeFlow() {
   const params = new URLSearchParams({
-    client_id: process.env.AZURE_CLIENT_ID,
-    scope: `${ORG_URL}/user_impersonation offline_access`,
+    client_id: clientId(),
+    scope: SCOPE,
   });
   const res = await fetch(`https://login.microsoftonline.com/${process.env.AZURE_TENANT_ID}/oauth2/v2.0/devicecode`, {
     method: "POST",
@@ -107,7 +119,7 @@ async function aguardarLogin(deviceCode, intervaloSeg) {
   // AAD quando vem acompanhado de secret (AADSTS700025).
   const params = new URLSearchParams({
     grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-    client_id: process.env.AZURE_CLIENT_ID,
+    client_id: clientId(),
     device_code: deviceCode,
   });
 
@@ -138,18 +150,17 @@ async function salvarRefreshToken(refreshToken) {
   // O token store é o mesmo da Function (src/shared/dataverseServiceAccountAuth.js):
   // grava no Blob E no arquivo local, porque o AAD rotaciona o refresh token a
   // cada troca — os dois lados precisam do token corrente.
-  const { defaultTokenStore, localFileTokenStore } = require("../src/shared/dataverseServiceAccountAuth");
-  process.env.PREMIUM_SYNC_TOKEN_FILE = LOCAL_COPY;
+  const { defaultTokenStore, localFileTokenStore } = auth;
 
   const connStr = connectionStringDoFunctionApp();
   if (!connStr) {
-    await localFileTokenStore().save(refreshToken);
+    await localFileTokenStore({ file: LOCAL_COPY }).save(refreshToken);
     return { blob: false, local: true, erroBlob: null };
   }
 
   process.env.AZURE_STORAGE_CONNECTION_STRING = connStr;
   try {
-    await defaultTokenStore().save(refreshToken);
+    await defaultTokenStore({ blobName: BLOB_NAME, file: LOCAL_COPY }).save(refreshToken);
     return { blob: true, local: true, erroBlob: null };
   } catch (e) {
     // O store composto grava o arquivo local antes do Blob: se o Blob falhou,
@@ -165,7 +176,9 @@ async function main() {
     throw new Error("AZURE_CLIENT_ID / AZURE_TENANT_ID não configurados (local.settings.json).");
   }
 
-  console.log(`Autorizando a conta de serviço na org ${ORG_URL}\n`);
+  console.log(PROJECT_MODE
+    ? "Autorizando a conta de serviço na API do Project (colunas personalizadas)\n"
+    : `Autorizando a conta de serviço na org ${ORG_URL}\n`);
 
   // O device code do AAD expira em 15 min. Em vez de encerrar, o script
   // emite um código novo e continua esperando — assim o terminal pode ficar

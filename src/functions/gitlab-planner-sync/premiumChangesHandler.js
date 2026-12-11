@@ -68,7 +68,11 @@ async function runPremiumChanges({ request, deps }) {
     if (!bucketId) {
       const buckets = await deps.listProjectBuckets({ projectId: planId });
       const wanted = (params.bucketName || deps.bucketName || "").toLowerCase();
-      const found = (buckets || []).find((b) => (b.name || "").toLowerCase() === wanted);
+      // Plano sem o bucket pedido (ex.: plano novo só com "Bucket 1"): cai no
+      // primeiro bucket em vez de recusar — as tasks ainda vão para o bucket
+      // da etapa quando ele existir (withStageBuckets).
+      const found =
+        (buckets || []).find((b) => (b.name || "").toLowerCase() === wanted) || (buckets || [])[0];
       if (!found) {
         const available = (buckets || []).map((b) => b.name).join(", ");
         return {

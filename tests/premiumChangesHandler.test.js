@@ -211,3 +211,23 @@ test("runPremiumChanges não busca a trava em dry run", async () => {
 
   assert.equal(acquired, 0, "dry run não escreve nada, não precisa de trava");
 });
+
+test("runPremiumChanges usa o primeiro bucket quando o plano não tem o bucket pedido", async () => {
+  const deps = makeDeps({
+    bucketId: undefined,
+    bucketName: "Backlog",
+    listProjectBuckets: async () => [{ id: "b-unico", name: "Bucket 1" }],
+  });
+  const res = await runPremiumChanges({ request: { body: { planId: PLAN_ID }, query: {} }, deps });
+
+  assert.equal(res.status, 200);
+  assert.equal(deps.calls.syncPage[0].bucketId, "b-unico");
+});
+
+test("runPremiumChanges ainda falha quando o plano não tem bucket nenhum", async () => {
+  const deps = makeDeps({ bucketId: undefined, bucketName: "Backlog", listProjectBuckets: async () => [] });
+  const res = await runPremiumChanges({ request: { body: { planId: PLAN_ID }, query: {} }, deps });
+
+  assert.equal(res.status, 400);
+  assert.match(res.body.error, /nenhum/);
+});

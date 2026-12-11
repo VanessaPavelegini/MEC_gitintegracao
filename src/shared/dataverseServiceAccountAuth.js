@@ -50,7 +50,7 @@ const AUTHORIZATION_HINT = "rode scripts/autorizarContaServicoPremium.js (device
 /**
  * Token store padrão: Blob Storage (mesma Storage Account do projeto irmão).
  */
-function blobTokenStore() {
+function blobTokenStore({ blobName = BLOB_NAME } = {}) {
   // Requerido sob demanda: o SDK depende de globalThis.crypto (Node >= 19).
   if (!globalThis.crypto) globalThis.crypto = require("node:crypto").webcrypto;
   const { BlobServiceClient } = require("@azure/storage-blob");
@@ -63,7 +63,7 @@ function blobTokenStore() {
   const getBlobClient = () =>
     BlobServiceClient.fromConnectionString(connStr)
       .getContainerClient(BLOB_CONTAINER)
-      .getBlockBlobClient(BLOB_NAME);
+      .getBlockBlobClient(blobName);
 
   const readEntry = async () => {
     const blobClient = getBlobClient();
@@ -96,10 +96,10 @@ function blobTokenStore() {
  * .premium-refresh-token.json que o script de autorização deixa na raiz.
  * Só é usado quando não há connection string de storage no ambiente.
  */
-function localFileTokenStore() {
+function localFileTokenStore({ file } = {}) {
   const fs = require("node:fs");
   const path = require("node:path");
-  const file = process.env.PREMIUM_SYNC_TOKEN_FILE || path.join(process.cwd(), ".premium-refresh-token.json");
+  file = file || process.env.PREMIUM_SYNC_TOKEN_FILE || path.join(process.cwd(), ".premium-refresh-token.json");
 
   const readEntry = () => {
     if (!fs.existsSync(file)) return null;
@@ -178,10 +178,10 @@ function compositeTokenStore({ blobStore, fileStore }) {
  * Storage account configurado? Se sim, grava no Blob E no arquivo local;
  * se não, só no arquivo local.
  */
-function defaultTokenStore() {
-  const fileStore = localFileTokenStore();
+function defaultTokenStore({ blobName, file } = {}) {
+  const fileStore = localFileTokenStore({ file });
   if (process.env.AZURE_STORAGE_CONNECTION_STRING || process.env.AzureWebJobsStorage) {
-    return compositeTokenStore({ blobStore: blobTokenStore(), fileStore });
+    return compositeTokenStore({ blobStore: blobTokenStore({ blobName }), fileStore });
   }
   return fileStore;
 }
@@ -198,28 +198,75 @@ function defaultTokenStore() {
  * @returns {Promise<string>} access token
  */
 async function getDataverseDelegatedToken({ orgUrl = DEFAULT_ORG_URL, fetchImpl, tokenStore, context } = {}) {
+  const clientId = process.env.AZURE_CLIENT_ID;
+  if (!process.env.AZURE_TENANT_ID || !clientId) {
+    throw new Error("AZURE_TENANT_ID / AZURE_CLIENT_ID não configurados");
+  }
+  return exchangeRefreshToken({
+    clientId,
+    scope: `${orgUrl}/user_impersonation offline_access`,
+    store: tokenStore || defaultTokenStore(),
+    where: `Blob ${BLOB_CONTAINER}/${BLOB_NAME}`,
+    hint: AUTHORIZATION_HINT,
+    fetchImpl,
+    context,
+  });
+}
+
+// ─── Token do Project (PSS) ───────────────────────────────────────────────────
+//
+// As colunas personalizadas do plano Premium (TIME, KANBAN, Estágio da HU,
+// Rótulos2, Rótulo3) não existem no Dataverse: só a API do serviço de
+// agendamento (https://project.microsoft.com/pss) as lê e grava. Ela exige um
+// token com audiência https://project.microsoft.com e escopo
+// user_impersonation, que o app-pnld não consegue obter (o recurso
+// "Portfolios" não expõe esse escopo para apps de terceiros). O cliente
+// público do Azure CLI consegue — por isso o refresh token da conta de serviço
+// para o PSS é obtido com o client id dele, em device code
+// (scripts/autorizarContaServicoPremium.js --project), e guardado num blob
+// separado do token do Dataverse.
+
+const PSS_CLIENT_ID = "04b07795-8ddb-461a-bbee-02f9e1bf7b46"; // Azure CLI (cliente público da Microsoft)
+const PSS_SCOPE = "https://project.microsoft.com/user_impersonation offline_access";
+const PSS_BLOB_NAME = process.env.PREMIUM_PSS_BLOB_NAME || "premium-pss-refresh-token.json";
+const PSS_LOCAL_FILE = require("node:path").join(process.cwd(), ".premium-pss-refresh-token.json");
+const PSS_AUTHORIZATION_HINT = "rode scripts/autorizarContaServicoPremium.js --project (device code flow) com a conta portaldedemandas@mec.gov.br";
+
+function pssTokenStore() {
+  return defaultTokenStore({ blobName: PSS_BLOB_NAME, file: process.env.PREMIUM_PSS_TOKEN_FILE || PSS_LOCAL_FILE });
+}
+
+async function getProjectServiceToken({ fetchImpl, tokenStore, context } = {}) {
+  if (!process.env.AZURE_TENANT_ID) throw new Error("AZURE_TENANT_ID não configurado");
+  return exchangeRefreshToken({
+    clientId: PSS_CLIENT_ID,
+    scope: PSS_SCOPE,
+    store: tokenStore || pssTokenStore(),
+    where: `Blob ${BLOB_CONTAINER}/${PSS_BLOB_NAME}`,
+    hint: PSS_AUTHORIZATION_HINT,
+    fetchImpl,
+    context,
+  });
+}
+
+// ─── Troca do refresh token ───────────────────────────────────────────────────
+
+async function exchangeRefreshToken({ clientId, scope, store, where, hint, fetchImpl, context }) {
   const doFetch = fetchImpl || globalThis.fetch;
-  const store = tokenStore || defaultTokenStore();
 
   const refreshToken = await store.read();
   if (!refreshToken) {
-    throw new Error(`Refresh token da conta de serviço não encontrado (Blob ${BLOB_CONTAINER}/${BLOB_NAME}) — ${AUTHORIZATION_HINT}`);
-  }
-
-  const tenantId = process.env.AZURE_TENANT_ID;
-  const clientId = process.env.AZURE_CLIENT_ID;
-  if (!tenantId || !clientId) {
-    throw new Error("AZURE_TENANT_ID / AZURE_CLIENT_ID não configurados");
+    throw new Error(`Refresh token da conta de serviço não encontrado (${where}) — ${hint}`);
   }
 
   const params = new URLSearchParams({
     grant_type: "refresh_token",
     client_id: clientId,
     refresh_token: refreshToken,
-    scope: `${orgUrl}/user_impersonation offline_access`,
+    scope,
   });
 
-  const response = await doFetch(`https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`, {
+  const response = await doFetch(`https://login.microsoftonline.com/${process.env.AZURE_TENANT_ID}/oauth2/v2.0/token`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: params.toString(),
@@ -235,11 +282,11 @@ async function getDataverseDelegatedToken({ orgUrl = DEFAULT_ORG_URL, fetchImpl,
 
   if (!response.status || response.status >= 400) {
     const message = data.error_description || data.error || text || `HTTP ${response.status}`;
-    throw new Error(`Falha ao renovar o token delegado da conta de serviço — ${AUTHORIZATION_HINT}. AAD respondeu ${response.status}: ${String(message).substring(0, 300)}`);
+    throw new Error(`Falha ao renovar o token delegado da conta de serviço — ${hint}. AAD respondeu ${response.status}: ${String(message).substring(0, 300)}`);
   }
 
   if (!data.access_token) {
-    throw new Error(`Troca do refresh token não devolveu access_token — ${AUTHORIZATION_HINT}`);
+    throw new Error(`Troca do refresh token não devolveu access_token — ${hint}`);
   }
 
   if (data.refresh_token) {
@@ -268,4 +315,10 @@ module.exports = {
   compositeTokenStore,
   defaultTokenStore,
   getDataverseDelegatedToken,
+  PSS_CLIENT_ID,
+  PSS_SCOPE,
+  PSS_BLOB_NAME,
+  PSS_LOCAL_FILE,
+  pssTokenStore,
+  getProjectServiceToken,
 };

@@ -16,6 +16,31 @@
 
 const { normalizeLabel } = require("./gitlabService");
 const { mapGitlabLabels, bucketForLabels } = require("./premiumLabelMap");
+const legacyMatch = require("./premiumLegacyMatch");
+const customColumns = require("./premiumCustomColumns");
+
+// Títulos de TODAS as issues (abertas e fechadas), para desempatar duas
+// issues com o mesmo código de HU. Cache curto por cliente do GitLab: uma
+// rodada percorre várias páginas e não precisa recarregar a lista.
+// Tarefa-resumo que recebe as tasks de HUs que ainda não existem no plano.
+const NEW_TASKS_PARENT_SUBJECT = "Novas do GitLab";
+
+const ISSUE_CATALOG_TTL_MS = 10 * 60 * 1000;
+const _issueCatalogCache = new WeakMap();
+
+async function loadIssueCatalog(gitlab) {
+  const hit = _issueCatalogCache.get(gitlab);
+  if (hit && Date.now() - hit.at < ISSUE_CATALOG_TTL_MS) return hit.items;
+  const items = [];
+  let page = 1;
+  for (let guard = 0; page && guard < 50; guard += 1) {
+    const res = await gitlab.listIssuesPage({ state: "all", per_page: 100, page, order_by: "created_at", sort: "asc" });
+    items.push(...(res?.items || []).map((i) => ({ iid: i.iid, title: i.title })));
+    page = res?.nextPage;
+  }
+  _issueCatalogCache.set(gitlab, { at: Date.now(), items });
+  return items;
+}
 
 // ─── Labels que não geram task ────────────────────────────────────────────────
 //
@@ -217,11 +242,14 @@ function buildBucketMoveEntity({ taskId, want }) {
  */
 function taskMatches(row, expected) {
   if (!row || !expected) return false;
-  if (row.msdyn_subject !== expected.msdyn_subject) return false;
-  if (descriptionFingerprint(row.msdyn_description) !== descriptionFingerprint(expected.msdyn_description)) return false;
-  if (Number(row.msdyn_progress ?? 0) !== Number(expected.msdyn_progress ?? 0)) return false;
-  if (!taskDateMatches(row.msdyn_start, expected.msdyn_start)) return false;
-  if (!taskDateMatches(row.msdyn_finish, expected.msdyn_finish)) return false;
+  // Só confere o que foi enviado: a task antiga recebe apenas o progresso.
+  const has = (field) => field in expected;
+  if (has("msdyn_subject") && row.msdyn_subject !== expected.msdyn_subject) return false;
+  if (has("msdyn_description")
+    && descriptionFingerprint(row.msdyn_description) !== descriptionFingerprint(expected.msdyn_description)) return false;
+  if (has("msdyn_progress") && Number(row.msdyn_progress ?? 0) !== Number(expected.msdyn_progress ?? 0)) return false;
+  if (has("msdyn_start") && !taskDateMatches(row.msdyn_start, expected.msdyn_start)) return false;
+  if (has("msdyn_finish") && !taskDateMatches(row.msdyn_finish, expected.msdyn_finish)) return false;
   return true;
 }
 
@@ -247,7 +275,13 @@ async function applyBatch({
   materializeTimeoutMs,
   materializeDelayMs,
   currentLabelsByTask,
+  emit = () => {},
+  gitlab,
+  teamByEmail,
 }) {
+  const itemEv = (issue, acao, mensagem) => emit({
+    tipo: "item", iid: issue.iid, titulo: issue.title, url: issue.web_url, acao, ...(mensagem ? { mensagem } : {}),
+  });
   // ─── Operation sets ─────────────────────────────────────────────────────────
   //
   // O Dataverse aplica o operation set de forma ASSÍNCRONA: a task só vira
@@ -269,9 +303,12 @@ async function applyBatch({
   // Sincroniza as associações de rótulo apenas após a task refletir os campos
   // do GitLab. Rótulo que não existe no plano é reportado em missingLabels —
   // não dá para criá-lo por API (o Project recusa o Create).
-  async function syncLabelsFor(setItems, currentByTask) {
-    for (const item of setItems) {
+  async function syncLabelsFor(allItems, currentByTask) {
+    // Task antiga (cadastrada à mão): rótulos são dos usuários, não do sync.
+    const setItems = allItems.filter((item) => !item.legacy);
+    for (const [i, item] of setItems.entries()) {
       const taskId = item.entity.msdyn_projecttaskid;
+      emit({ tipo: "etapa", texto: `Gravando rótulos #${item.issue.iid} (${i + 1}/${setItems.length})` });
       try {
         const { missing, stale, blocked } = await premium.synchronizeTaskLabels({
           taskId,
@@ -292,7 +329,81 @@ async function applyBatch({
     }
   }
 
+  // Atribuições = participantes da issue no GitLab que são membros da equipe
+  // do plano. Só ACRESCENTA: atribuição feita à mão no Planner fica. Task
+  // antiga (cadastrada à mão) não recebe atribuição do sync.
+  async function syncAssignmentsFor(allItems) {
+    if (!teamByEmail || teamByEmail.size === 0 || typeof gitlab?.listIssueParticipants !== "function") return;
+    const alvo = allItems.filter((item) => !item.legacy);
+    if (alvo.length === 0) return;
+    const taskIdOf = (item) => item.existingTaskId || item.entity.msdyn_projecttaskid;
+    const current = await premium.listTaskAssignmentsForTasks({
+      taskIds: alvo.map(taskIdOf), token, baseUrl: orgUrl, fetchImpl,
+    });
+    const novas = [];
+    for (const item of alvo) {
+      const taskId = taskIdOf(item);
+      let participants;
+      try {
+        participants = await gitlab.listIssueParticipants(item.issue.iid);
+      } catch (e) {
+        result.errors.push({ iid: item.issue.iid, message: `participantes do GitLab não lidos: ${e.message}` });
+        continue;
+      }
+      const have = current.get(taskId) || new Set();
+      const want = new Map();
+      for (const p of participants || []) {
+        const teamId = teamByEmail.get(`${p.username}@mec.gov.br`.toLowerCase());
+        if (teamId && !have.has(teamId)) want.set(teamId, p.username);
+      }
+      for (const [teamId, username] of want) novas.push({ item, taskId, teamId, username });
+    }
+    if (novas.length === 0) return;
+
+    emit({ tipo: "etapa", texto: `Atribuindo ${novas.length} participante(s) no Planner` });
+    const setId = await premium.createOperationSet({
+      projectId: planId, description: `Sync GitLab → Planner Premium (atribuições) — plano ${planId}`,
+      token, baseUrl: orgUrl, fetchImpl,
+    });
+    try {
+      await premium.queueCreateAssignments({
+        operationSetId: setId,
+        entities: novas.map((n) => ({
+          "@odata.type": "Microsoft.Dynamics.CRM.msdyn_resourceassignment",
+          msdyn_resourceassignmentid: require("node:crypto").randomUUID(),
+          msdyn_name: n.username,
+          "msdyn_taskid@odata.bind": `/msdyn_projecttasks(${n.taskId})`,
+          "msdyn_projectteamid@odata.bind": `/msdyn_projectteams(${n.teamId})`,
+          "msdyn_projectid@odata.bind": `/msdyn_projects(${planId})`,
+        })),
+        token, baseUrl: orgUrl, fetchImpl,
+      });
+      await premium.executeOperationSet({ operationSetId: setId, token, baseUrl: orgUrl, fetchImpl });
+    } catch (e) {
+      try { await premium.abandonOperationSet({ operationSetId: setId, token, baseUrl: orgUrl, fetchImpl }); } catch { /* best effort */ }
+      for (const n of novas) result.errors.push({ iid: n.item.issue.iid, message: `atribuição não enviada: ${e.message}` });
+      return;
+    }
+
+    // Descartar o set antes de materializar cancela a escrita.
+    let pendentes = novas;
+    const deadline = Date.now() + MATERIALIZE_TIMEOUT_MS;
+    while (pendentes.length > 0 && Date.now() < deadline) {
+      const agora = await premium.listTaskAssignmentsForTasks({
+        taskIds: [...new Set(pendentes.map((n) => n.taskId))], token, baseUrl: orgUrl, fetchImpl,
+      });
+      pendentes = pendentes.filter((n) => !agora.get(n.taskId)?.has(n.teamId));
+      if (pendentes.length > 0) await new Promise((resolve) => setTimeout(resolve, MATERIALIZE_DELAY_MS));
+    }
+    await discardSet(setId);
+    for (const n of pendentes) {
+      result.errors.push({ iid: n.item.issue.iid, message: `atribuição de ${n.username} não confirmada no Planner` });
+    }
+  }
+
   async function runSet(setItems, setMode) {
+    const verbo = { create: "Criando", update: "Atualizando", bucket: "Movendo de coluna" }[setMode] || "Gravando";
+    emit({ tipo: "etapa", texto: `${verbo} ${setItems.length} tarefa(s) no Planner` });
     const description = `Sync GitLab → Planner Premium (${setMode}) — ${setItems.length} task(s) — plano ${planId}`;
     const setId = await premium.createOperationSet({
       projectId: planId,
@@ -341,6 +452,7 @@ async function applyBatch({
     }
     const pending = new Set(expected.keys());
     if (pending.size === 0) return pending;
+    emit({ tipo: "etapa", texto: `Aguardando o Planner confirmar ${pending.size} tarefa(s)` });
 
     const busca = async (id) =>
       premium.getTaskById({
@@ -483,6 +595,7 @@ async function applyBatch({
     const confirmed = items.filter((item) => !faltando.has(item.entity.msdyn_projecttaskid));
     await moveBuckets(confirmed);
     await syncLabelsFor(confirmed, currentLabelsByTask);
+    await syncAssignmentsFor(confirmed);
     for (const item of items) {
       const id = item.entity.msdyn_projecttaskid;
       if (!faltando.has(id) && !semTask.has(item.issue.iid)) {
@@ -504,7 +617,9 @@ async function applyBatch({
     const setId = await runSet(toCreate, "create");
     const faltando = await waitForMaterialization(toCreate);
     await discardSet(setId);
-    await syncLabelsFor(toCreate.filter((item) => !faltando.has(item.entity.msdyn_projecttaskid)), currentLabelsByTask);
+    const criadas = toCreate.filter((item) => !faltando.has(item.entity.msdyn_projecttaskid));
+    await syncLabelsFor(criadas, currentLabelsByTask);
+    await syncAssignmentsFor(criadas);
     for (const item of toCreate) {
       const id = item.entity.msdyn_projecttaskid;
       if (!faltando.has(id) && !semTask.has(item.issue.iid)) {
@@ -528,6 +643,7 @@ async function applyBatch({
     const confirmedAdopted = adopted.filter((item) => !faltando.has(item.existingTaskId));
     await moveBuckets(confirmedAdopted);
     await syncLabelsFor(confirmedAdopted, currentLabelsByTask);
+    await syncAssignmentsFor(confirmedAdopted);
     for (const item of adopted) {
       if (!faltando.has(item.existingTaskId) && !semTask.has(item.issue.iid)) {
         taskIds[item.entity.msdyn_subject] = item.existingTaskId;
@@ -543,19 +659,22 @@ async function applyBatch({
   }
 
   const toSave = mode === "create" ? [...toCreate, ...adopted] : items;
-  for (const { issue, entity, existingTaskId } of toSave) {
+  for (const { issue, entity, existingTaskId, legacy } of toSave) {
     // Task que não refletiu o conteúdo esperado: o erro já foi registrado no
     // bloco do set. O mapping NÃO pode ser gravado aqui — o pmo_gitlab_updatedat
     // é o que o diff da próxima rodada lê para saber se a issue mudou. Se
     // avançasse, a issue voltaria como "unchanged" e o update perdido nunca
     // mais seria tentado: a falha viraria permanente e silenciosa.
-    if (semTask.has(issue.iid)) continue;
+    if (semTask.has(issue.iid)) {
+      const ultimo = [...result.errors].reverse().find((e) => e.iid === issue.iid);
+      itemEv(issue, "erro", ultimo?.message || "a task não foi confirmada no Planner");
+      continue;
+    }
     const taskId = existingTaskId || taskIds[entity.msdyn_subject];
     if (!taskId) {
-      result.errors.push({
-        iid: issue.iid,
-        message: "task criada mas o id não foi localizado no Planner — mapping não gravado (pode recriar na próxima rodada)",
-      });
+      const message = "task criada mas o id não foi localizado no Planner — mapping não gravado (pode recriar na próxima rodada)";
+      result.errors.push({ iid: issue.iid, message });
+      itemEv(issue, "erro", message);
       continue;
     }
 
@@ -567,13 +686,18 @@ async function applyBatch({
         planId,
         gitlabIid: issue.iid,
         plannerTaskId: taskId,
-        plannerBucketId: bucketFor ? bucketFor(issue) : bucketId,
+        // Task antiga fica na coluna em que os usuários a puseram.
+        plannerBucketId: legacy
+          ? lastRows.get(taskId)?._msdyn_projectbucket_value || null
+          : (bucketFor ? bucketFor(issue) : bucketId),
         gitlabUpdatedAt: issue.updated_at,
         hasUpdatedAtColumn,
         issueData: issue,
       });
+      itemEv(issue, mode === "create" ? "nova" : "atualizada");
     } catch (e) {
       result.errors.push({ iid: issue.iid, message: e.message });
+      itemEv(issue, "erro", e.message);
     }
   }
 }
@@ -616,8 +740,16 @@ async function syncPage({
   materializeDelayMs,
   forceUpdate = false,
   bucketsByName,
+  onEvent,
+  openPss,
 }) {
   const startedAt = Date.now();
+  // Progresso ao vivo (popup do Kanban). Falha de quem escuta não derruba o sync.
+  const emit = (ev) => { try { onEvent?.(ev); } catch { /* informativo */ } };
+  const itemEv = (issue, acao, mensagem) => emit({
+    tipo: "item", iid: issue.iid, titulo: issue.title, url: issue.web_url, acao, ...(mensagem ? { mensagem } : {}),
+  });
+  emit({ tipo: "pagina", fase: phase, pagina: page });
   // Bucket da etapa da sprint (premiumLabelMap.bucketForLabels); sem o mapa
   // de buckets do plano, ou sem o bucket da etapa, vai para o bucket padrão.
   const bucketFor = (issue) => bucketsByName?.get(bucketForLabels(issue?.labels)) || bucketId;
@@ -665,6 +797,7 @@ async function syncPage({
   for (const issue of items) {
     if (!isClosedPhase && isSkippedByLabels(issue.labels, skipLabels)) {
       result.skipped += 1;
+      itemEv(issue, "pulada");
       continue;
     }
     eligible.push(issue);
@@ -693,8 +826,74 @@ async function syncPage({
     _hasUpdatedAtColumnCache.set(prdBaseUrl, hasUpdatedAtColumn);
   }
 
+  // ─── Tasks antigas do plano ─────────────────────────────────────────────────
+  //
+  // Tasks cadastradas à mão (sem "[#iid]") alimentam relatórios (Power BI):
+  // o sync as reconhece pelo código da HU e só leva a task a 100% quando a
+  // issue fecha — título, datas, notas, coluna, rótulos e o progresso parcial
+  // continuam sendo dos usuários.
+  let planTaskById = new Map();
+  let legacyIndex = null;
+  if (token && typeof premium.listPlanTasks === "function") {
+    const planTasks = await premium.listPlanTasks({ projectId: planId, token, baseUrl: orgUrl, fetchImpl });
+    planTaskById = new Map((planTasks || []).map((t) => [t.msdyn_projecttaskid, t]));
+    legacyIndex = legacyMatch.buildLegacyIndex(planTasks);
+  }
+  const legacyTaskOf = (taskId) => {
+    const t = planTaskById.get(taskId);
+    return t && !legacyMatch.isSyncSubject(t.msdyn_subject) ? t : null;
+  };
+  let taken = null;
+  let competitors = null;
+  const findLegacy = async (issue) => {
+    if (!legacyIndex || legacyIndex.size === 0) return null;
+    if (!legacyMatch.huCode(issue.title) || legacyMatch.isApontamento(issue.title)) return null;
+    if (!taken) {
+      const all = await mapping.listMappingsByPlan({ baseUrl: prdBaseUrl, token: prdToken, fetchImpl, planId });
+      taken = new Set((all || []).map((m) => m.pmo_plannertaskid).filter(Boolean));
+    }
+    if (!competitors) competitors = legacyMatch.buildCompetitorIndex(await loadIssueCatalog(gitlab));
+    const found = legacyMatch.findLegacyTask(issue, legacyIndex, { taken, competitors });
+    if (found) taken.add(found.msdyn_projecttaskid);
+    return found;
+  };
+  // Equipe do plano por e-mail (atribuições = participantes do GitLab).
+  let teamByEmail = null;
+  if (!dryRun && token && typeof premium.listPlanTeam === "function" && typeof gitlab.listIssueParticipants === "function") {
+    const team = await premium.listPlanTeam({ projectId: planId, token, baseUrl: orgUrl, fetchImpl });
+    teamByEmail = new Map((team || []).filter((t) => t.email).map((t) => [t.email, t.teamId]));
+  }
+  const legacyItem = (issue, task) => ({
+    issue,
+    legacy: true,
+    existingTaskId: task.msdyn_projecttaskid,
+    entity: {
+      "@odata.type": "Microsoft.Dynamics.CRM.msdyn_projecttask",
+      msdyn_projecttaskid: task.msdyn_projecttaskid,
+      msdyn_progress: 1,
+    },
+  });
+  // Onde a task nova entra na árvore: ao lado da task da mesma HU (ex.:
+  // Apontamentos da HU0311 junto da HU0311) ou, sem HU no plano, dentro da
+  // tarefa-resumo "Novas do GitLab". Nunca como filha da HU — isso a
+  // transformaria em tarefa-resumo e mudaria datas e progresso dela.
+  const novasDoGitlab = [...planTaskById.values()].find((t) => t.msdyn_subject === NEW_TASKS_PARENT_SUBJECT);
+  const parentFor = (issue) => {
+    if (!legacyIndex) return undefined;
+    const sameHu = legacyIndex.get(legacyMatch.huCode(issue.title)) || [];
+    const sibling = sameHu.find((t) => t._msdyn_parenttask_value);
+    return sibling?._msdyn_parenttask_value || novasDoGitlab?.msdyn_projecttaskid;
+  };
+  const precisaConcluir = (issue, task) => issue.state === "closed" && Number(task.msdyn_progress ?? 0) < 1;
+  // Vínculo sem escrita na task (issue aberta, ou task já em 100%).
+  const legacyLinks = [];
+  // Task antiga levada a 100%.
+  const legacyUpdates = [];
+  result.legacy = [];
+
   const creates = [];
   const updates = [];
+  const iguais = [];
 
   for (const issue of eligible) {
     const existing = mappingByIid.get(Number(issue.iid));
@@ -702,12 +901,32 @@ async function syncPage({
 
     if (action === "unchanged") {
       result.unchanged += 1;
+      iguais.push(issue);
+      continue;
+    }
+
+    // Já vinculada a uma task antiga: modo conservador.
+    const linkedLegacy = action === "update" ? legacyTaskOf(existing.pmo_plannertaskid) : null;
+    // Sem vínculo: procura a task antiga da HU antes de criar outra.
+    const adopted = action === "create" ? await findLegacy(issue) : null;
+    const legacyTask = linkedLegacy || adopted;
+    if (legacyTask) {
+      const concluir = precisaConcluir(issue, legacyTask);
+      if (adopted) {
+        result.legacy.push({
+          iid: issue.iid, taskId: legacyTask.msdyn_projecttaskid, task: legacyTask.msdyn_subject,
+          titulo: issue.title, acao: concluir ? "concluir" : "vincular",
+        });
+      }
+      if (concluir) legacyUpdates.push(legacyItem(issue, legacyTask));
+      else legacyLinks.push({ issue, task: legacyTask });
       continue;
     }
 
     // Fase "closed": issue sem task não gera task (só completa o que existe).
     if (action === "create" && isClosedPhase) {
       result.skipped += 1;
+      itemEv(issue, "pulada");
       continue;
     }
 
@@ -725,7 +944,9 @@ async function syncPage({
     } else {
       creates.push({
         issue,
-        entity: require("./premiumDataverse").buildTaskEntity({ issue, projectId: planId, bucketId: bucketFor(issue) }),
+        entity: require("./premiumDataverse").buildTaskEntity({
+          issue, projectId: planId, bucketId: bucketFor(issue), parentTaskId: parentFor(issue),
+        }),
       });
     }
   }
@@ -743,8 +964,9 @@ async function syncPage({
   // tocada (ficaria sempre divergente e o sync reescreveria a task a cada
   // rodada) e o nome é reportado em missingLabels.
   const applyLabelSync = async (items, currentByTask) => {
-    for (const item of items) {
+    for (const [i, item] of items.entries()) {
       const taskId = item.entity.msdyn_projecttaskid;
+      emit({ tipo: "etapa", texto: `Gravando rótulos #${item.issue.iid} (${i + 1}/${items.length})` });
       try {
         const { missing, stale, blocked } = await premium.synchronizeTaskLabels({
           taskId,
@@ -758,8 +980,11 @@ async function syncPage({
         for (const name of missing) result.missingLabels.add(name);
         for (const name of stale || []) result.staleLabels.add(name);
         for (const name of blocked || []) result.blockedLabels.add(`#${item.issue.iid} ${name}`);
+        // Issue que também foi criada/atualizada já teve o resultado avisado.
+        if (!escritas.has(item.issue.iid)) itemEv(item.issue, "rotulos");
       } catch (error) {
         result.errors.push({ iid: item.issue.iid, message: error.message });
+        if (!escritas.has(item.issue.iid)) itemEv(item.issue, "erro", error.message);
       }
     }
   };
@@ -784,6 +1009,7 @@ async function syncPage({
     for (const issue of eligible) {
       const mapping = mappingByIid.get(Number(issue.iid));
       if (!mapping?.pmo_plannertaskid) continue;
+      if (legacyTaskOf(mapping.pmo_plannertaskid)) continue;
       // Os rótulos do GitLab chegam traduzidos para as 25 vagas do plano
       // (premiumLabelMap); os sem destino ficam só nas Notas da task.
       const wanted = mapGitlabLabels(issue.labels);
@@ -807,7 +1033,12 @@ async function syncPage({
   }
 
   result.created = creates.length;
-  result.updated = updates.length;
+  result.updated = updates.length + legacyUpdates.length;
+  result.unchanged += legacyLinks.length;
+
+  const comRotulos = new Set(labelSync.map((item) => item.issue.iid));
+  const escritas = new Set([...creates, ...updates, ...legacyUpdates].map((item) => item.issue.iid));
+  for (const issue of iguais) if (!comRotulos.has(issue.iid)) itemEv(issue, "igual");
 
   if (nextPage) {
     result.nextCursor = encodeCursor(nextPage, phase);
@@ -839,6 +1070,9 @@ async function syncPage({
       planId, bucketId, bucketFor, hasUpdatedAtColumn, result,
       materializeTimeoutMs, materializeDelayMs,
       currentLabelsByTask,
+      emit,
+      gitlab,
+      teamByEmail,
     });
   }
 
@@ -850,18 +1084,119 @@ async function syncPage({
       planId, bucketId, bucketFor, hasUpdatedAtColumn, result,
       materializeTimeoutMs, materializeDelayMs,
       currentLabelsByTask,
+      emit,
+      gitlab,
+      teamByEmail,
     });
+  }
+
+  for (const batch of chunk(legacyUpdates, batchSize)) {
+    await applyBatch({
+      items: batch,
+      mode: "update",
+      premium, mapping, token, prdToken, orgUrl, prdBaseUrl, fetchImpl,
+      planId, bucketId, bucketFor, hasUpdatedAtColumn, result,
+      materializeTimeoutMs, materializeDelayMs,
+      currentLabelsByTask,
+      emit,
+      gitlab,
+      teamByEmail,
+    });
+  }
+
+  // Vínculo com a task antiga, sem escrever nela: só o mapping (que guarda o
+  // updated_at da issue, para a próxima rodada não reprocessar).
+  for (const { issue, task } of legacyLinks) {
+    try {
+      await mapping.saveMappingPremium({
+        baseUrl: prdBaseUrl,
+        token: prdToken,
+        fetchImpl,
+        planId,
+        gitlabIid: issue.iid,
+        plannerTaskId: task.msdyn_projecttaskid,
+        plannerBucketId: task._msdyn_projectbucket_value || null,
+        gitlabUpdatedAt: issue.updated_at,
+        hasUpdatedAtColumn,
+        issueData: issue,
+      });
+      itemEv(issue, "igual");
+    } catch (e) {
+      result.errors.push({ iid: issue.iid, message: e.message });
+      itemEv(issue, "erro", e.message);
+    }
   }
 
   // Rótulos de tasks cujo conteúdo já estava em dia: o espelhamento dos
   // rótulos não depende de reescrever a task.
   await applyLabelSync(labelSync, currentLabelsByTask);
 
+  await syncCustomColumns({
+    eligible, planId, openPss, emit, result, legacyTaskOf,
+    readMappings: () => mapping.listMappingsForIids({
+      baseUrl: prdBaseUrl, token: prdToken, fetchImpl, planId, iids: eligible.map((i) => Number(i.iid)),
+    }),
+  });
+
   result.missingLabels = [...result.missingLabels];
   result.staleLabels = [...result.staleLabels];
   result.blockedLabels = [...result.blockedLabels];
   result.durationMs = Date.now() - startedAt;
   return result;
+}
+
+/**
+ * Colunas personalizadas do plano (TIME, KANBAN, Estágio da HU, Rótulos2,
+ * Rótulo3), gravadas pela API do Project (PSS) a partir dos rótulos do GitLab.
+ *
+ * - Só em task do sync ([#iid]): task antiga é dos usuários (Power BI).
+ * - Sem rótulo correspondente a coluna não é tocada (nunca limpa).
+ * - Toda task do sync da página é conferida (não só as alteradas): só o que
+ *   difere do valor atual é gravado. Isso também preenche as tasks antigas do
+ *   sync na primeira rodada.
+ * - Roda depois das escritas no Dataverse e relê os mappings: só task
+ *   confirmada no plano recebe colunas. Falha aqui não desfaz nada do resto —
+ *   abrir o PSS que falha vai para result.columns.error; falha de uma task
+ *   vira erro da issue.
+ */
+async function syncCustomColumns({ eligible, planId, openPss, emit, result, legacyTaskOf, readMappings }) {
+  result.columns = { updated: 0 };
+  if (typeof openPss !== "function" || eligible.length === 0) return;
+
+  // Antes de abrir o PSS: alguma issue tem rótulo de coluna?
+  const comRotulo = eligible.filter((issue) => customColumns.hasColumnLabel(issue.labels));
+  if (comRotulo.length === 0) return;
+
+  try {
+    const mappings = await readMappings();
+    const taskByIid = new Map((mappings || []).filter((m) => m.pmo_plannertaskid).map((m) => [Number(m.pmo_gitlab_iid), m.pmo_plannertaskid]));
+    const alvo = comRotulo
+      .map((issue) => ({ issue, taskId: taskByIid.get(Number(issue.iid)) }))
+      .filter((a) => a.taskId && !legacyTaskOf(a.taskId));
+    if (alvo.length === 0) return;
+
+    emit({ tipo: "etapa", texto: `Conferindo as colunas TIME/KANBAN de ${alvo.length} tarefa(s)` });
+    const pss = await openPss({ planId });
+    const plan = customColumns.buildColumnPlan(await pss.listFields());
+    const fieldIds = Object.values(plan).map((c) => c.fieldId);
+    if (fieldIds.length === 0) return;
+    const current = await pss.listTaskValues(fieldIds);
+
+    for (const { issue, taskId } of alvo) {
+      const desired = customColumns.desiredColumnValues(issue.labels, plan);
+      const diff = customColumns.diffColumnValues(desired, current.get(String(taskId).toLowerCase()) || {});
+      if (Object.keys(diff).length === 0) continue;
+      try {
+        await pss.patchTask(taskId, diff);
+        result.columns.updated += 1;
+      } catch (e) {
+        result.errors.push({ iid: issue.iid, message: `colunas personalizadas não gravadas: ${e.message}` });
+      }
+    }
+  } catch (e) {
+    result.columns.error = e.message;
+    emit({ tipo: "etapa", texto: `Colunas TIME/KANBAN não conferidas: ${e.message}` });
+  }
 }
 
 /**
