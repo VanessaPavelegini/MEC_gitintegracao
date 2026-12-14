@@ -10,9 +10,9 @@
 //   GET  /api/gitlab-planner-premium-sync-usuario           → { allowed, user } — o botão aparece?
 //                                                             ?como=<email> no "Ver como" do Portal
 //   POST /api/gitlab-planner-premium-sync-usuario           → 202 { jobId } — põe o sync na fila
-//        body opcional: { planId, lookbackMinutes } — planId vem da propriedade
+//        body opcional: { planId } — planId vem da propriedade
 //        "Plano de destino" do web part (padrão: PREMIUM_HOMOLOGACAO_PLAN_ID);
-//        lookbackMinutes padrão 24 h
+//        janela fixa de 3 dias (BUTTON_LOOKBACK_MINUTES em premiumUserSync.js)
 //   GET  /api/gitlab-planner-premium-sync-usuario/progresso/{jobId}
 //                                                           → progresso (premiumSyncProgress) — só do dono
 //

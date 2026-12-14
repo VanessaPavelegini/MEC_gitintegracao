@@ -120,6 +120,24 @@ test("exchangeOnBehalfOf propaga o erro do Entra", async () => {
   );
 });
 
+// ─── Janela do botão: sempre os últimos 3 dias ───────────────────────────────
+
+test("o botão sincroniza sempre as issues alteradas nos últimos 3 dias", async () => {
+  const d = deps();
+  let recebido;
+  d.startJob = async (args) => { recebido = args; return "job-1"; };
+  await runUserSync({ authorization: `Bearer ${tokenDe("antoniopimenta@mec.gov.br")}`, deps: d });
+  assert.equal(recebido.lookbackMinutes, 3 * 24 * 60);
+});
+
+test("a janela do botão não muda com o que vier no corpo do pedido", async () => {
+  const d = deps();
+  let recebido;
+  d.startJob = async (args) => { recebido = args; return "job-1"; };
+  await runUserSync({ authorization: `Bearer ${tokenDe("antoniopimenta@mec.gov.br")}`, body: { lookbackMinutes: 60 }, deps: d });
+  assert.equal(recebido.lookbackMinutes, 3 * 24 * 60);
+});
+
 // ─── Plano de destino vindo do botão (propriedade do web part) ───────────────
 
 test("runUserSync repassa ao sync o plano enviado pelo botão", async () => {

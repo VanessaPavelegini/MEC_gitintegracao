@@ -1,5 +1,10 @@
 "use strict";
 
+// O botão do Kanban sincroniza SEMPRE as issues alteradas nos últimos 3 dias
+// (decisão do usuário em 14/12/2026). A janela não vem do pedido: o timer e a
+// rota de mudanças continuam com o padrão deles (24 h).
+const BUTTON_LOOKBACK_MINUTES = 3 * 24 * 60;
+
 // Sync GitLab → Planner Premium disparado pelo botão do Kanban (SPFx), com a
 // identidade de QUEM CLICOU.
 //
@@ -114,7 +119,7 @@ async function runUserSync({ authorization, body, deps }) {
     dataverseToken,
     user: who.user,
     planId,
-    lookbackMinutes: body?.lookbackMinutes,
+    lookbackMinutes: BUTTON_LOOKBACK_MINUTES,
   });
   return { status: 202, body: { ok: true, jobId, user: who.user } };
 }
@@ -185,4 +190,5 @@ async function exchangeOnBehalfOf({ assertion, tenantId, clientId, clientSecret,
   return data.access_token;
 }
 
-module.exports = { runUserSync, checkUserSync, runQueuedSync, getUserSyncProgress, exchangeOnBehalfOf, decodeClaims };
+module.exports = {
+  BUTTON_LOOKBACK_MINUTES, runUserSync, checkUserSync, runQueuedSync, getUserSyncProgress, exchangeOnBehalfOf, decodeClaims };
