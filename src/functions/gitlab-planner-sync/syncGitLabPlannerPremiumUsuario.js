@@ -229,3 +229,7 @@ app.storageQueue("syncGitLabPlannerPremiumUsuarioFila", {
     );
   },
 });
+
+// O webhook do GitLab (syncGitLabPlannerPremiumWebhook.js) roda o mesmo sync,
+// com a mesma trava, só que com a conta de serviço.
+module.exports = { runChanges, progressStore };
